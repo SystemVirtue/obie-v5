@@ -21,10 +21,11 @@ import { SearchInterface } from './components/SearchInterface';
 import { SearchResult } from '../../shared/types';
 import { BackgroundPlaylist, DEFAULT_BACKGROUND_ASSETS } from './components/BackgroundPlaylist';
 import { cleanDisplayText } from '../../shared/media-utils';
+import { GuestApp } from './guest/GuestApp';
 
 const PLAYER_ID = '00000000-0000-0000-0000-000000000001'; // Default player
 
-function App() {
+function KioskApp() {
   const [session, setSession] = useState<KioskSession | null>(null);
   const [settings, setSettings] = useState<PlayerSettings | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -614,6 +615,18 @@ function App() {
         </main>
       </div>
     );
+}
+
+// Guest mode is an opt-in, additive route: it is reachable only when the URL
+// carries `?mode=guest`, which only ever happens on a phone that scanned the
+// venue QR code. Without that parameter this file renders exactly as before.
+function App() {
+  const isGuestMode =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('mode') === 'guest';
+
+  if (isGuestMode) return <GuestApp />;
+  return <KioskApp />;
 }
 
 export default App;
