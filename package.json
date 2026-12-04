@@ -28,7 +28,10 @@
     "test:kiosk": "playwright test --project=kiosk",
     "test:player": "playwright test --project=player",
     "test:queue": "playwright test tests/admin/queue.spec.ts",
-    "test:report": "playwright show-report"
+    "test:report": "playwright show-report",
+    "lint:migration": "node scripts/check-additive-migration.mjs supabase/migrations/20260524000000_guest_requests.sql",
+    "lint:migration:self-test": "node scripts/check-additive-migration.mjs --self-test",
+    "test:guest": "node scripts/test-guest-rpcs.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.58.2",
