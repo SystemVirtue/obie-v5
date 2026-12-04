@@ -5,6 +5,28 @@ All notable changes to Obie Jukebox will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+#### Guest song requests (opt-in)
+
+- ✨ `?mode=guest` route: a venue QR code grants a time-limited session (≤ 180
+  min) so a guest can search the Cloudflare R2 library from their own phone and
+  add one song to the queue, with no credits and no freeplay
+- ✨ Migration `20260524000000_guest_requests.sql`: `guest_settings`,
+  `guest_sessions`, `guest_requests`, `guest_media_flags` plus 6 `guest_*`
+  functions, all additive
+- ✨ `guest-request` edge function (`session` / `search` / `request` / `status`)
+  with HMAC-signed session tokens
+- ✨ `scripts/guest-qr.mjs` to mint and rotate the venue token and adjust limits
+- ✨ `scripts/check-additive-migration.mjs` to fail CI if the migration ever
+  touches pre-existing schema
+- ✨ Playwright suites for the guest HTTP contract and phone-sized UI flows
+
+This is additive: with `?mode=guest` absent the kiosk, admin and player behave
+exactly as before. See `docs/guest-requests/`.
+
 ## [2.0.0] - 2025-11-06
 
 ### 🎉 Major Rewrite - Server-First Architecture
