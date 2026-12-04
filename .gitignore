@@ -60,3 +60,7 @@ test-results/
 
 # Tool cache
 .impeccable/
+
+# Venue QR codes contain the guest venue token — never commit them.
+guest-qr.png
+guest-qr.svg
