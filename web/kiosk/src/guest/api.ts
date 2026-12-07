@@ -9,6 +9,14 @@ const ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
 export type GuestSource = 'cloudflare' | 'youtube';
 
+/**
+ * The three mutually-exclusive media modes. 'karaoke' and 'library' are exact
+ * complements over the venue's own catalogue; 'all' is their union.
+ */
+export type GuestSearchMode = 'karaoke' | 'library' | 'all';
+
+export const GUEST_SEARCH_MODES: readonly GuestSearchMode[] = ['karaoke', 'library', 'all'];
+
 export interface GuestSearchResult {
   id: string;
   source: GuestSource;
@@ -30,9 +38,55 @@ export interface GuestSourceAvailability {
   youtube: boolean;
 }
 
+/** Which of the three media modes this venue can actually deliver. */
+export type GuestModeAvailability = Record<GuestSearchMode, boolean>;
+
+/**
+ * Fallback availability, derived from the source switches alone. Used when the
+ * deployed function is older than this client and reports no `modes`, so the
+ * selector still hides what the venue cannot serve.
+ */
+function deriveModes(sources: GuestSourceAvailability): GuestModeAvailability {
+  return {
+    karaoke: sources.karaoke,
+    library: true,
+    all: sources.karaoke && sources.youtube,
+  };
+}
+
+function normaliseModes(
+  raw: unknown,
+  fallback: GuestModeAvailability
+): GuestModeAvailability {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const value = raw as Record<string, unknown>;
+  return {
+    karaoke: value.karaoke === true,
+    library: value.library !== false,
+    all: value.all === true,
+  };
+}
+
+/**
+ * Pick a mode to run. Mirrors the server's clamp: an unavailable or
+ * unrecognised choice falls back to the widest mode this venue offers.
+ */
+export function resolveGuestMode(
+  wanted: GuestSearchMode,
+  modes: GuestModeAvailability
+): GuestSearchMode {
+  if (modes[wanted]) return wanted;
+  if (modes.all) return 'all';
+  if (modes.karaoke) return 'karaoke';
+  return 'library';
+}
+
 export interface GuestSearchResponse {
   results: GuestSearchResult[];
   sources: GuestSourceAvailability;
+  modes: GuestModeAvailability;
+  /** The mode the server actually ran, after clamping to the venue's limits. */
+  mode: GuestSearchMode;
 }
 
 export interface GuestActiveRequest {
@@ -60,6 +114,25 @@ export interface GuestSessionInfo {
   requestLane: string;
   /** Server-side source switches, so the page only offers what is available. */
   sources: GuestSourceAvailability;
+  /** Server-side mode availability, so the selector hides unusable modes. */
+  modes: GuestModeAvailability;
+  /** null until the guest picks a name; the page prompts when it is null. */
+  displayName: string | null;
+  staged: GuestStagedRequest[];
+}
+
+/**
+ * A song the guest picked while their queue slot was still occupied. The
+ * server moves it into the queue on its own once the slot frees up.
+ */
+export interface GuestStagedRequest {
+  id: string;
+  title: string;
+  artist: string | null;
+  sourceType: GuestSource;
+  duration: number | null;
+  thumbnail: string | null;
+  createdAt: string;
 }
 
 /** Every error the RPC or function can produce, plus transport failures. */
@@ -71,6 +144,10 @@ export type GuestErrorCode =
   | 'duplicate_in_queue'
   | 'rate_limited'
   | 'queue_full'
+  | 'staged_full'
+  | 'not_found'
+  | 'invalid_media'
+  | 'name_too_short'
   | 'server_error'
   | 'network_error'
   | 'bad_request';
@@ -97,8 +174,17 @@ export class GuestError extends Error {
 export function guestErrorMessage(error: GuestError): string {
   switch (error.code) {
     case 'request_already_active':
-      // Fixed copy: the venue sign says exactly this.
+      // Only reached if staging was refused: the song could not be lined up
+      // behind the one already playing.
       return 'You already have a request in the queue';
+    case 'staged_full':
+      return 'You already have the maximum number of songs lined up';
+    case 'invalid_media':
+      return 'That song cannot be requested — try another';
+    case 'not_found':
+      return 'That request is no longer queued';
+    case 'name_too_short':
+      return 'Please use at least 2 characters';
     case 'duplicate_in_queue':
       return 'That song is already in the queue';
     case 'rate_limited': {
@@ -135,6 +221,10 @@ const KNOWN_CODES: GuestErrorCode[] = [
   'duplicate_in_queue',
   'rate_limited',
   'queue_full',
+  'staged_full',
+  'not_found',
+  'invalid_media',
+  'name_too_short',
   'server_error',
   'bad_request',
 ];
@@ -206,6 +296,44 @@ function normaliseResult(row: Record<string, unknown>): GuestSearchResult {
   };
 }
 
+/** The guest's own snapshot: display name plus the songs lined up behind them. */
+export interface GuestMyRequests {
+  displayName: string | null;
+  staged: GuestStagedRequest[];
+  stagedLimit: number | null;
+}
+
+function normaliseStaged(raw: unknown): GuestStagedRequest[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map((entry) => {
+    const row = (entry ?? {}) as Record<string, unknown>;
+    return {
+      id: String(row.id ?? ''),
+      title: String(row.title ?? ''),
+      artist: (row.artist as string | null) ?? null,
+      sourceType: row.sourceType === 'youtube' ? 'youtube' : 'cloudflare',
+      duration: (row.duration as number | null) ?? null,
+      thumbnail: (row.thumbnail as string | null) ?? null,
+      createdAt: String(row.createdAt ?? ''),
+    };
+  });
+}
+
+/**
+ * Normalises the `guest_my_requests` payload. Accepts either the bare payload
+ * or the wrapper the function returns, so callers can pass `my_requests`,
+ * `payload`, or the whole response body.
+ */
+function normaliseMyRequests(raw: unknown): GuestMyRequests {
+  const source = (raw ?? {}) as Record<string, unknown>;
+  const body = (source.my_requests ?? source.payload ?? source) as Record<string, unknown>;
+  return {
+    displayName: typeof body.displayName === 'string' ? body.displayName : null,
+    staged: normaliseStaged(body.staged),
+    stagedLimit: typeof body.stagedLimit === 'number' ? body.stagedLimit : null,
+  };
+}
+
 function normaliseSources(
   raw: unknown,
   fallback: GuestSourceAvailability
@@ -226,6 +354,16 @@ export async function startGuestSession(
   const payload = await call({ action: 'session', venue_token: venueToken, device_id: deviceId });
   const settings = (payload.settings ?? {}) as Record<string, unknown>;
 
+  // The session nests the source switches under `search_*`; the search
+  // response reports them unsuffixed. Rename so both paths agree.
+  const sources = normaliseSources(
+    {
+      karaoke_enabled: settings.search_karaoke_enabled,
+      youtube_enabled: settings.search_youtube_enabled,
+    },
+    { karaoke: true, youtube: false }
+  );
+
   return {
     token: String(payload.token),
     expiresAt: new Date(String(payload.expires_at)).getTime(),
@@ -233,44 +371,78 @@ export async function startGuestSession(
     sessionMinutes: Number(settings.session_minutes ?? 180),
     maxActiveRequests: Number(settings.max_active_requests_per_device ?? 1),
     requestLane: String(settings.request_lane ?? 'priority'),
-    // The session nests the source switches under `search_*`; the search
-    // response reports them unsuffixed. Rename so both paths agree.
-    sources: normaliseSources(
-      {
-        karaoke_enabled: settings.search_karaoke_enabled,
-        youtube_enabled: settings.search_youtube_enabled,
-      },
-      { karaoke: true, youtube: false }
-    ),
+    sources,
+    modes: normaliseModes(payload.modes, deriveModes(sources)),
+    displayName: typeof payload.display_name === 'string' ? payload.display_name : null,
+    staged: normaliseStaged(payload.staged),
   };
 }
 
+/** EDIT FOUR: a name the venue can call the guest by. Trimmed server-side. */
+export async function setGuestDisplayName(token: string, displayName: string): Promise<string | null> {
+  const payload = await call({ action: 'name', display_name: displayName }, token);
+  return typeof payload.display_name === 'string' ? payload.display_name : null;
+}
+
+/** EDIT FIVE. Only staged songs can be cancelled; the queued one cannot. */
+export async function cancelStagedRequest(
+  token: string,
+  requestId: string
+): Promise<GuestMyRequests> {
+  const payload = await call({ action: 'unstage', request_id: requestId }, token);
+  return normaliseMyRequests(payload);
+}
+
+/** Refresh the guest's own state without pulling the whole queue snapshot. */
+export async function fetchMyRequests(token: string): Promise<GuestMyRequests> {
+  const payload = await call({ action: 'mine' }, token);
+  return normaliseMyRequests(payload);
+}
+
 /**
- * Search. The returned `sources` is what the server actually allowed, not what
- * was asked for — a guest can only narrow the venue's switches, never widen
- * them — so the caller can drop a chip the venue has just turned off.
+ * Search one media mode. The returned `sources`/`modes` are what the server
+ * actually allowed, not what was asked for — a guest can only narrow the
+ * venue's switches, never widen them — so the caller can drop an option the
+ * venue has just turned off.
  */
 export async function searchMedia(
   token: string,
   query: string,
-  options: { karaoke: boolean; youtube: boolean }
+  options: { mode: GuestSearchMode }
 ): Promise<GuestSearchResponse> {
-  const payload = await call(
-    { action: 'search', q: query, karaoke: options.karaoke, youtube: options.youtube },
-    token
+  const payload = await call({ action: 'search', q: query, mode: options.mode }, token);
+  const sources = normaliseSources(payload.sources, { karaoke: true, youtube: false });
+  const modes = normaliseModes(payload.modes, deriveModes(sources));
+  const mode = resolveGuestMode(
+    typeof payload.mode === 'string' ? (payload.mode as GuestSearchMode) : options.mode,
+    modes
   );
+
   return {
     results: Array.isArray(payload.results)
       ? (payload.results as Record<string, unknown>[]).map(normaliseResult)
       : [],
-    sources: normaliseSources(payload.sources, { karaoke: true, youtube: false }),
+    sources,
+    modes,
+    mode,
   };
+}
+
+export interface GuestRequestOutcome {
+  queueItemId: string | null;
+  position: number | null;
+  /**
+   * True when the guest already held the queue slot and the song was lined up
+   * behind it instead. It will be promoted server-side, not by this page.
+   */
+  staged: boolean;
+  myRequests: GuestMyRequests;
 }
 
 export async function requestSong(
   token: string,
   result: GuestSearchResult
-): Promise<{ queueItemId: string; position: number | null }> {
+): Promise<GuestRequestOutcome> {
   const payload = await call(
     {
       action: 'request',
@@ -289,8 +461,10 @@ export async function requestSong(
   );
 
   return {
-    queueItemId: String(payload.queue_item_id ?? ''),
+    queueItemId: payload.queue_item_id ? String(payload.queue_item_id) : null,
     position: (payload.position as number | null) ?? null,
+    staged: payload.staged === true,
+    myRequests: normaliseMyRequests(payload),
   };
 }
 
@@ -299,6 +473,9 @@ export interface GuestStatus {
   activeCount: number;
   maxActive: number;
   queue: GuestQueueRow[];
+  displayName: string | null;
+  staged: GuestStagedRequest[];
+  stagedLimit: number | null;
 }
 
 export async function fetchGuestStatus(token: string): Promise<GuestStatus> {
@@ -311,5 +488,8 @@ export async function fetchGuestStatus(token: string): Promise<GuestStatus> {
     activeCount: Number(payload.active_count ?? (active ? 1 : 0)),
     maxActive: Math.max(1, Number(payload.max_active ?? 1)),
     queue: Array.isArray(payload.queue) ? (payload.queue as GuestQueueRow[]) : [],
+    displayName: typeof payload.display_name === 'string' ? payload.display_name : null,
+    staged: normaliseStaged(payload.staged),
+    stagedLimit: typeof payload.staged_limit === 'number' ? payload.staged_limit : null,
   };
 }

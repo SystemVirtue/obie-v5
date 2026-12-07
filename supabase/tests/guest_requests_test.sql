@@ -130,6 +130,87 @@ SELECT pg_temp.assert(
   (SELECT count(*) FROM public.guest_search_library('song title', true, 25, 1)) = 1,
   'offset honoured');
 
+-- ------------------------------------ guest_search_library_mode (exclusive)
+-- The kiosk mode radio needs karaoke-only, which p_include_karaoke cannot
+-- express (it is inclusive). karaoke and library must be exact complements so
+-- that their union is 'all' for every query the guest can type, and each half
+-- must agree with the boolean RPC it supersedes.
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','karaoke',25,0)) = 1,
+  'karaoke mode returns only the karaoke track (got ' ||
+  (SELECT count(*)::text FROM public.guest_search_library_mode('love','karaoke',25,0)) || ')');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','library',25,0)) = 1,
+  'library mode excludes the karaoke track (got ' ||
+  (SELECT count(*)::text FROM public.guest_search_library_mode('love','library',25,0)) || ')');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','all',25,0)) = 2,
+  'all mode combines both halves (got ' ||
+  (SELECT count(*)::text FROM public.guest_search_library_mode('love','all',25,0)) || ')');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','all',25,0)) =
+  (SELECT count(*) FROM public.guest_search_library_mode('love','karaoke',25,0))
+  + (SELECT count(*) FROM public.guest_search_library_mode('love','library',25,0)),
+  'karaoke + library partition all mode exactly');
+SELECT pg_temp.assert(
+  (SELECT bool_and(is_karaoke) FROM public.guest_search_library_mode('love','karaoke',25,0)),
+  'karaoke mode leaks no non-karaoke row');
+SELECT pg_temp.assert(
+  (SELECT bool_and(NOT is_karaoke) FROM public.guest_search_library_mode('love','library',25,0)),
+  'library mode leaks no karaoke row');
+
+-- Equivalence with the boolean RPC: the mode RPC is a superset, so any drift
+-- here would silently change search results between old and new callers.
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','library',25,0)) =
+  (SELECT count(*) FROM public.guest_search_library('love', false, 25, 0)),
+  'library mode matches guest_search_library(include_karaoke false)');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','all',25,0)) =
+  (SELECT count(*) FROM public.guest_search_library('love', true, 25, 0)),
+  'all mode matches guest_search_library(include_karaoke true)');
+SELECT pg_temp.assert(
+  (SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '')
+     FROM public.guest_search_library_mode('love','library',25,0)) =
+  (SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '')
+     FROM (SELECT id FROM public.guest_search_library('love', false, 25, 0)) s),
+  'library mode returns the identical result set, not merely the same size');
+SELECT pg_temp.assert(
+  (SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '')
+     FROM public.guest_search_library_mode('song title','library',25,0)) =
+  (SELECT coalesce(string_agg(id::text, ',' ORDER BY id), '')
+     FROM (SELECT id FROM public.guest_search_library('song title', false, 25, 0)) s),
+  'multi-token queries stay equivalent between the two RPCs');
+
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','nonsense',25,0)) = 1,
+  'an unrecognised mode degrades to library rather than failing');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love')) = 1,
+  'the default mode is library');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love',NULL,25,0)) = 1,
+  'a null mode degrades to library');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('lo','all',25,0)) = 0,
+  'mode search rejects a too-short query');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode(repeat('a', 200),'all',25,0)) = 0,
+  'mode search rejects an over-long query');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','all',1,0)) = 1,
+  'mode search honours and clamps the limit');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library_mode('love','all',25,1)) = 1,
+  'mode search honours the offset');
+SELECT pg_temp.assert(
+  (SELECT title FROM public.guest_search_library_mode('love','all',25,0) LIMIT 1) = 'Karaoke Love',
+  'mode search keeps the shared title ordering');
+SELECT pg_temp.assert(
+  (SELECT youtube_id FROM public.guest_search_library_mode('song title 99','library',25,0) LIMIT 1)
+    = 'yt99',
+  'mode search still exposes youtube_id for duplicate suppression');
+
 -- ------------------------------------------------- guest_queue_snapshot
 SELECT pg_temp.assert(
   (SELECT count(*) FROM public.guest_queue_snapshot('00000000-0000-0000-0000-000000000001')
@@ -464,7 +545,171 @@ SELECT pg_temp.assert(
       AND requested_by = 'guest'),
   'guest_requests rows match guest queue rows');
 
--- ------------------------------------------------- function privilege lockdown
+-- --------------------------- guest_profiles / staged requests (EDIT FOUR)
+-- A guest holds one song in the priority queue at a time, so a second request
+-- must be parked rather than refused, and must then be promoted automatically
+-- once the guest's queue slot empties.
+DELETE FROM public.guest_staged_requests WHERE player_id = '00000000-0000-0000-0000-000000000001';
+DELETE FROM public.guest_profiles        WHERE player_id = '00000000-0000-0000-0000-000000000001';
+
+SELECT pg_temp.assert(
+  (SELECT error_code FROM public.guest_set_display_name(
+     '00000000-0000-0000-0000-000000000001',
+     '11111111-1111-1111-1111-111111111111', 'A')) = 'name_too_short',
+  'a one-character display name is refused');
+SELECT pg_temp.assert(
+  (SELECT display_name FROM public.guest_set_display_name(
+     '00000000-0000-0000-0000-000000000001',
+     '11111111-1111-1111-1111-111111111111', '  Mike  ')) = 'Mike',
+  'display name is trimmed and stored');
+SELECT pg_temp.assert(
+  (SELECT display_name FROM public.guest_set_display_name(
+     '00000000-0000-0000-0000-000000000001',
+     '11111111-1111-1111-1111-111111111111', 'Mikey')) = 'Mikey',
+  'renaming the same device replaces the previous name');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_profiles
+    WHERE player_id = '00000000-0000-0000-0000-000000000001') = 1,
+  'one profile row per device, never a duplicate');
+SELECT pg_temp.assert(
+  (SELECT length(display_name) FROM public.guest_set_display_name(
+     '00000000-0000-0000-0000-000000000001',
+     '11111111-1111-1111-1111-111111111111', repeat('x', 40))) = 24,
+  'an over-long display name is truncated to 24 characters');
+
+-- A device that has never been named reports a null display name.
+SELECT pg_temp.assert(
+  (public.guest_my_requests('00000000-0000-0000-0000-000000000001',
+                            '55555555-5555-5555-5555-555555555555')->>'displayName') IS NULL,
+  'an unnamed device has no display name');
+SELECT pg_temp.assert(
+  jsonb_typeof(public.guest_my_requests('00000000-0000-0000-0000-000000000001',
+                                        '55555555-5555-5555-5555-555555555555')->'staged') = 'array',
+  'staged is always an array, never null');
+SELECT pg_temp.assert(
+  (public.guest_my_requests('00000000-0000-0000-0000-000000000001',
+                            '55555555-5555-5555-5555-555555555555')->'active')
+    = 'null'::jsonb,
+  'active is null when the guest has nothing in the queue');
+
+SELECT pg_temp.assert(
+  (SELECT ok FROM public.guest_stage_request(
+     '00000000-0000-0000-0000-000000000001', '55555555-5555-5555-5555-555555555555',
+     NULL, 'stage-a', 'Staged Song', 'Staged Artist', 'https://x/sa', 190, NULL)),
+  'a song can be staged while nothing is active');
+SELECT pg_temp.assert(
+  jsonb_array_length(public.guest_my_requests(
+    '00000000-0000-0000-0000-000000000001',
+    '55555555-5555-5555-5555-555555555555')->'staged') = 1,
+  'the staged song appears in the payload');
+SELECT pg_temp.assert(
+  (SELECT ok FROM public.guest_stage_request(
+     '00000000-0000-0000-0000-000000000001', '55555555-5555-5555-5555-555555555555',
+     NULL, 'stage-a', 'Staged Song', 'Staged Artist', 'https://x/sa', 190, NULL)),
+  're-staging the same song is an idempotent success');
+SELECT pg_temp.assert(
+  jsonb_array_length(public.guest_my_requests(
+    '00000000-0000-0000-0000-000000000001',
+    '55555555-5555-5555-5555-555555555555')->'staged') = 1,
+  're-staging does not create a second row');
+SELECT pg_temp.assert(
+  (SELECT error_code FROM public.guest_stage_request(
+     '00000000-0000-0000-0000-000000000001', '55555555-5555-5555-5555-555555555555',
+     NULL, NULL, 'No Source', NULL, 'https://x/ns', NULL, NULL)) = 'invalid_media',
+  'staging without a source id is rejected');
+SELECT pg_temp.assert(
+  (SELECT error_code FROM public.guest_stage_request(
+     '00000000-0000-0000-0000-000000000001', '55555555-5555-5555-5555-555555555555',
+     NULL, 'no-url', 'No Url', NULL, NULL, NULL, NULL)) = 'invalid_media',
+  'staging without a url is rejected (media_items.url is NOT NULL)');
+
+-- Cap: five staged rows per device.
+INSERT INTO public.guest_staged_requests
+  (player_id, device_id, source_id, title, url, source_type)
+SELECT '00000000-0000-0000-0000-000000000001',
+       '55555555-5555-5555-5555-555555555555',
+       'filler-' || i, 'Filler ' || i, 'https://x/filler/' || i, 'cloudflare'
+FROM generate_series(1,4) i;
+SELECT pg_temp.assert(
+  (SELECT error_code FROM public.guest_stage_request(
+     '00000000-0000-0000-0000-000000000001', '55555555-5555-5555-5555-555555555555',
+     NULL, 'stage-over', 'Over', NULL, 'https://x/over', NULL, NULL)) = 'staged_full',
+  'the staged cap is enforced');
+
+-- Cancel (EDIT FIVE) removes only staged rows.
+SELECT pg_temp.assert(
+  (SELECT ok FROM public.guest_unstage_request(
+     '00000000-0000-0000-0000-000000000001', '55555555-5555-5555-5555-555555555555',
+     (SELECT id FROM public.guest_staged_requests
+       WHERE player_id = '00000000-0000-0000-0000-000000000001'
+         AND source_id = 'stage-a'))),
+  'a staged request can be cancelled');
+SELECT pg_temp.assert(
+  (SELECT error_code FROM public.guest_unstage_request(
+     '00000000-0000-0000-0000-000000000001', '55555555-5555-5555-5555-555555555555',
+     gen_random_uuid())) = 'not_found',
+  'cancelling a request that is not yours is refused');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_staged_requests
+    WHERE player_id = '00000000-0000-0000-0000-000000000001') = 4,
+  'exactly one staged row was removed');
+
+-- Promotion: nothing moves while the guest is active, and the next staged song
+-- goes in once the guest's queue slot frees up.
+DELETE FROM public.guest_staged_requests
+  WHERE player_id = '00000000-0000-0000-0000-000000000001'
+    AND source_id <> 'filler-1';
+DELETE FROM public.guest_requests WHERE player_id = '00000000-0000-0000-0000-000000000001';
+DELETE FROM public.queue WHERE player_id = '00000000-0000-0000-0000-000000000001';
+
+-- Earlier sections spend the per-device request allowance, so lift it here;
+-- the promotion path is not what the rate limiter is being tested for.
+UPDATE public.guest_settings SET rate_limit_count = 100
+ WHERE player_id = '00000000-0000-0000-0000-000000000001';
+
+DELETE FROM public.guest_sessions
+ WHERE player_id = '00000000-0000-0000-0000-000000000001'
+   AND device_id = '55555555-5555-5555-5555-555555555555';
+
+INSERT INTO public.guest_sessions (player_id, device_id, expires_at)
+VALUES ('00000000-0000-0000-0000-000000000001',
+        '55555555-5555-5555-5555-555555555555', now() + interval '2 hours');
+
+DO $$
+DECLARE
+  p CONSTANT UUID := '00000000-0000-0000-0000-000000000001';
+  d CONSTANT UUID := '55555555-5555-5555-5555-555555555555';
+  v_sid UUID;
+  r RECORD;
+BEGIN
+  SELECT id INTO v_sid FROM public.guest_sessions
+   WHERE player_id = p AND device_id = d LIMIT 1;
+
+  SELECT * INTO r FROM public.guest_request_song(
+    p, d, v_sid, 'promo-a', 'Now Playing', 'Artist', 'https://x/pa', 200, NULL);
+
+  PERFORM pg_temp.assert(r.ok, 'the guest''s own request enters the queue');
+  PERFORM pg_temp.assert(
+    public.guest_promote_staged(p) = 0,
+    'nothing is promoted while the guest has an active request');
+
+  UPDATE public.queue SET played_at = now() WHERE id = r.queue_item_id;
+
+  PERFORM pg_temp.assert(
+    public.guest_promote_staged(p) = 1,
+    'the staged song is promoted once the guest''s slot frees up');
+  PERFORM pg_temp.assert(
+    (public.guest_my_requests(p, d)->'active'->>'title') = 'Filler 1',
+    'the promoted song is the oldest staged one');
+  PERFORM pg_temp.assert(
+    jsonb_array_length(public.guest_my_requests(p, d)->'staged') = 0,
+    'promotion clears the staged row');
+  PERFORM pg_temp.assert(
+    public.guest_promote_staged(p) = 0,
+    'promotion is idempotent and promotes one song per device');
+END $$;
+
+-- -- ------------------------------------------------- function privilege lockdown
 -- Supabase grants EXECUTE to anon/authenticated by default on every new
 -- function in public, so a bare "REVOKE ... FROM PUBLIC" leaves the function
 -- callable by anon. Only guest_queue_snapshot (public now-playing) may be
@@ -495,7 +740,8 @@ SELECT pg_temp.assert(
   (SELECT count(*) FROM information_schema.role_table_grants
     WHERE table_schema = 'public' AND grantee IN ('anon', 'authenticated')
       AND table_name IN ('guest_settings','guest_sessions',
-                         'guest_requests','guest_media_flags')) = 0,
+                         'guest_requests','guest_media_flags',
+                         'guest_profiles','guest_staged_requests')) = 0,
   'anon/authenticated hold no privileges on guest tables');
 
 \echo '=== ALL GUEST RPC TESTS PASSED ==='

@@ -28,6 +28,24 @@ const MIN_QUERY_LENGTH = 3;
 /** Sources a guest may request from. media_items.source_type has no CHECK. */
 const GUEST_SOURCE_TYPES = ['cloudflare', 'youtube'];
 
+// Error codes the kiosk page knows how to word. Anything else is reported as a
+// generic server error so an unexpected string cannot leak through to the UI.
+const GUEST_ERROR_CODES = [
+  'feature_disabled',
+  'session_expired',
+  'player_offline',
+  'request_already_active',
+  'duplicate_in_queue',
+  'rate_limited',
+  'queue_full',
+  'staged_full',
+  'not_found',
+  'invalid_media',
+  'name_too_short',
+  'bad_request',
+  'server_error',
+];
+
 function env(name: string): string {
   return (Deno.env.get(name) ?? '').trim();
 }
@@ -143,6 +161,71 @@ async function resolveVenue(
 interface GuestSearchSettings {
   karaoke_enabled: boolean;
   youtube_enabled: boolean;
+}
+
+/**
+ * The guest UI's three mutually-exclusive media modes. 'karaoke' and 'library'
+ * are exact complements over the venue's own catalogue, and 'all' is their
+ * union, so a song can never be unreachable in every mode.
+ */
+type GuestSearchMode = 'karaoke' | 'library' | 'all';
+
+interface GuestModeAvailability {
+  karaoke: boolean;
+  library: boolean;
+  all: boolean;
+}
+
+/**
+ * Which media modes this venue can actually deliver.
+ *
+ * The venue's own non-karaoke catalogue always exists, so 'library' is always
+ * offered — with YouTube switched off it simply contains no YouTube rows.
+ * 'karaoke' needs the Cloudflare karaoke collection, and 'all' only means
+ * something once both collections are reachable. Modes that cannot be honoured
+ * are reported as unavailable so the guest UI hides them rather than offering a
+ * tap that returns nothing.
+ */
+function availableModes(sources: GuestSearchSettings): GuestModeAvailability {
+  return {
+    karaoke: sources.karaoke_enabled,
+    library: true,
+    all: sources.karaoke_enabled && sources.youtube_enabled,
+  };
+}
+
+/**
+ * Pick the mode to run, clamped to what the venue allows. A guest can only
+ * narrow what the venue offers; an unavailable or unrecognised request falls
+ * back to the widest mode that is available.
+ */
+function resolveMode(requested: unknown, modes: GuestModeAvailability): GuestSearchMode {
+  const value = typeof requested === 'string' ? requested.trim().toLowerCase() : '';
+  if (value === 'karaoke' && modes.karaoke) return 'karaoke';
+  if (value === 'library' && modes.library) return 'library';
+  if (value === 'all' && modes.all) return 'all';
+  if (modes.all) return 'all';
+  if (modes.karaoke) return 'karaoke';
+  return 'library';
+}
+
+/**
+ * The mode a request is asking for. Clients that predate the three-way mode
+ * sent the old inclusive karaoke boolean, where `true` meant "karaoke
+ * alongside everything" (= all) and `false` meant "non-karaoke only"
+ * (= library), so those requests keep their existing result set.
+ */
+function requestedMode(body: Record<string, unknown>): unknown {
+  return typeof body.mode === 'string' ? body.mode : body.karaoke === true ? 'all' : 'library';
+}
+
+/** True when the RPC itself is absent, i.e. this function shipped first. */
+function isMissingFunction(error: { code?: string; message?: string }): boolean {
+  return (
+    error.code === '42883' ||
+    error.code === 'PGRST202' ||
+    (error.message ?? '').includes('Could not find the function')
+  );
 }
 
 /**
@@ -284,6 +367,22 @@ async function handleSession(req: Request, body: Record<string, unknown>) {
 
   opportunisticallyPurge(supabase);
 
+  // A name is optional at session time: the guest page prompts for it once it
+  // has a token, so a first-time visitor is never blocked by the session call.
+  const username = readString(body, 'username', 24);
+  if (username) {
+    const named = await db().rpc('guest_set_display_name', {
+      p_player_id: settings.player_id,
+      p_device_id: deviceId,
+      p_display_name: username,
+    });
+    if (named.error) {
+      console.error('[guest-request] set_display_name failed:', named.error.code ?? 'unknown');
+    }
+  }
+
+  const myRequests = await readMyRequests(supabase, settings.player_id, deviceId);
+
   const token = await signToken(
     {
       sid: sessionId,
@@ -299,6 +398,12 @@ async function handleSession(req: Request, body: Record<string, unknown>) {
     token,
     expires_at: expiresAt,
     player_id: settings.player_id,
+    // Reported at boot so the guest page can render the mode selector before
+    // the first keystroke, rather than after.
+    modes: availableModes(sources),
+    // null until the guest picks a name, which is what triggers the prompt.
+    display_name: myRequests.display_name,
+    staged: myRequests.staged,
     settings: {
       session_minutes: settings.session_minutes,
       max_active_requests_per_device: settings.max_active_requests_per_device,
@@ -424,18 +529,35 @@ async function handleSearch(req: Request, claims: GuestClaims, body: Record<stri
   const supabase = db();
   const sources = await resolveSearchSettings(supabase, claims.pid);
 
-  // A guest can only ever narrow what the venue allows, never widen it: both
-  // flags are ANDed with the server-side setting, so flipping a switch in the
+  // A guest can only ever narrow what the venue allows, never widen it: the
+  // mode is clamped against the same settings, so flipping a switch in the
   // admin UI takes effect on the guest's next search with no redeploy.
-  const includeKaraoke = body.karaoke === true && sources.karaoke_enabled;
-  const includeYouTube = body.youtube === true && sources.youtube_enabled;
+  const modes = availableModes(sources);
+  const mode = resolveMode(requestedMode(body), modes);
+  // With the toggles replaced by a mode, YouTube is simply present whenever the
+  // venue has it on; the mode decides which of its rows qualify.
+  const includeYouTube = sources.youtube_enabled;
 
-  const { data, error } = await supabase.rpc('guest_search_library', {
+  let { data, error } = await supabase.rpc('guest_search_library_mode', {
     p_q: rawQuery,
-    p_include_karaoke: includeKaraoke,
+    p_mode: mode,
     p_limit: boundedLimit,
     p_offset: boundedOffset,
   });
+
+  if (error && isMissingFunction(error)) {
+    // Deployed ahead of the migration: fall back to the boolean RPC so search
+    // keeps working. 'karaoke' degrades to the full catalogue rather than
+    // failing, which is the closest thing the old function can do.
+    const legacy = await supabase.rpc('guest_search_library', {
+      p_q: rawQuery,
+      p_include_karaoke: mode !== 'library',
+      p_limit: boundedLimit,
+      p_offset: boundedOffset,
+    });
+    data = legacy.data;
+    error = legacy.error;
+  }
 
   if (error) {
     console.error('[guest-request] search failed:', error.code ?? 'unknown');
@@ -448,7 +570,9 @@ async function handleSearch(req: Request, claims: GuestClaims, body: Record<stri
   // covers is dropped, so a song never appears twice.
   const youtube = includeYouTube
     ? (await searchYouTube(rawQuery, boundedLimit)).filter(
-        (row) => includeKaraoke || !row.is_karaoke
+        // Karaoke / Singalong is a karaoke-only view, so a YouTube result the
+        // heuristics do not read as karaoke has no business in it.
+        (row) => mode !== 'karaoke' || row.is_karaoke
       )
     : [];
 
@@ -458,6 +582,115 @@ async function handleSearch(req: Request, claims: GuestClaims, body: Record<stri
     // Re-reported on every search so a mid-session change by the operator is
     // reflected on the guest's next keystroke, without a re-scan.
     sources,
+    modes,
+    mode,
+  });
+}
+
+type GuestDb = ReturnType<typeof db>;
+
+interface MyRequests {
+  payload: Record<string, unknown> | null;
+  display_name: string | null;
+  staged: unknown[];
+  staged_limit: number | null;
+}
+
+/**
+ * One read of guest_my_requests, normalised. Never throws: a failed read
+ * degrades to "no staged requests" rather than breaking a request or a poll.
+ */
+async function readMyRequests(
+  supabase: GuestDb,
+  playerId: string,
+  deviceId: string
+): Promise<MyRequests> {
+  const { data, error } = await supabase.rpc('guest_my_requests', {
+    p_player_id: playerId,
+    p_device_id: deviceId,
+  });
+
+  if (error) {
+    console.error('[guest-request] my_requests failed:', error.code ?? 'unknown');
+    return { payload: null, display_name: null, staged: [], staged_limit: null };
+  }
+
+  const payload = (data ?? null) as Record<string, unknown> | null;
+  const staged = Array.isArray(payload?.staged) ? (payload!.staged as unknown[]) : [];
+
+  return {
+    payload,
+    display_name: typeof payload?.displayName === 'string' ? payload.displayName : null,
+    staged,
+    staged_limit: typeof payload?.stagedLimit === 'number' ? payload.stagedLimit : null,
+  };
+}
+
+/** Promotion is best-effort: a failure must never fail the caller's action. */
+async function promoteStaged(supabase: GuestDb, playerId: string): Promise<void> {
+  const { error } = await supabase.rpc('guest_promote_staged', { p_player_id: playerId });
+  if (error) {
+    console.error('[guest-request] promote_staged failed:', error.code ?? 'unknown');
+  }
+}
+
+async function handleName(req: Request, claims: GuestClaims, body: Record<string, unknown>) {
+  const displayName = readString(body, 'display_name', 32);
+  if (!displayName) return badRequest(req, 'display_name is required');
+
+  const { data, error } = await db().rpc('guest_set_display_name', {
+    p_player_id: claims.pid,
+    p_device_id: claims.did,
+    p_display_name: displayName,
+  });
+
+  if (error) {
+    console.error('[guest-request] set_display_name failed:', error.code ?? 'unknown');
+    return json(req, { ok: false, error_code: 'server_error' }, 500);
+  }
+
+  const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+  if (!row) return json(req, { ok: false, error_code: 'server_error' }, 500);
+  if (!row.ok) return json(req, row, 409);
+
+  const myRequests = await readMyRequests(db(), claims.pid, claims.did);
+  return json(req, { ...row, my_requests: myRequests.payload }, 200);
+}
+
+/** EDIT FIVE. Cancels a STAGED song only; the queued song is never removable. */
+async function handleUnstage(req: Request, claims: GuestClaims, body: Record<string, unknown>) {
+  const requestId = readString(body, 'request_id', 64);
+  if (!requestId || !UUID_RE.test(requestId)) return badRequest(req, 'request_id must be a UUID');
+
+  const { data, error } = await db().rpc('guest_unstage_request', {
+    p_player_id: claims.pid,
+    p_device_id: claims.did,
+    p_request_id: requestId,
+  });
+
+  if (error) {
+    console.error('[guest-request] unstage_request failed:', error.code ?? 'unknown');
+    return json(req, { ok: false, error_code: 'server_error' }, 500);
+  }
+
+  const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
+  if (!row) return json(req, { ok: false, error_code: 'server_error' }, 500);
+
+  return json(req, { ...row, my_requests: row.payload ?? null }, row.ok ? 200 : 409);
+}
+
+/** Explicit refresh of the guest's own state, without the full queue snapshot. */
+async function handleMine(req: Request, claims: GuestClaims) {
+  const supabase = db();
+  await promoteStaged(supabase, claims.pid);
+  const myRequests = await readMyRequests(supabase, claims.pid, claims.did);
+
+  return json(req, {
+    ok: true,
+    display_name: myRequests.display_name,
+    staged: myRequests.staged,
+    staged_limit: myRequests.staged_limit,
+    my_requests: myRequests.payload,
   });
 }
 
@@ -500,15 +733,69 @@ async function handleRequest(req: Request, claims: GuestClaims, body: Record<str
     return json(req, { ok: false, error_code: 'server_error' }, 500);
   }
 
-  const row = Array.isArray(data) ? data[0] : data;
+  const row = (Array.isArray(data) ? data[0] : data) as Record<string, unknown> | null;
   if (!row) return json(req, { ok: false, error_code: 'server_error' }, 500);
 
+  if (!row.ok && row.error_code === 'request_already_active') {
+    // EDIT FOUR: the guest already holds the queue slot, so line the song up
+    // behind it rather than turning them away. Promotion happens server-side
+    // once the slot frees up, so this works even if they close the page.
+    const staged = await db().rpc('guest_stage_request', {
+      p_player_id: claims.pid,
+      p_device_id: claims.did,
+      p_session_id: claims.sid,
+      p_source_id: sourceId,
+      p_title: title,
+      p_artist: artist,
+      p_url: url,
+      p_duration: duration,
+      p_thumbnail: thumbnail,
+      p_source_type: sourceType,
+      p_metadata: metadata,
+    });
+
+    const stagedRow = (Array.isArray(staged.data) ? staged.data[0] : staged.data) as
+      | Record<string, unknown>
+      | null;
+
+    if (staged.error || !stagedRow || !stagedRow.ok) {
+      // Staging itself failed (cap reached, unusable media). Say why: the guest
+      // is already at the queue limit, so "request already active" would be
+      // misleading advice they cannot act on.
+      const reason = typeof stagedRow?.error_code === 'string' ? stagedRow.error_code : '';
+      const code = GUEST_ERROR_CODES.includes(reason) ? reason : 'request_already_active';
+      return json(req, { ...row, ok: false, error_code: code }, code === 'rate_limited' ? 429 : 409);
+    }
+
+    return json(req, {
+      ...row,
+      ok: true,
+      // The queue refused, but the request itself succeeded. Clearing the code
+      // keeps a successful response from looking like a failure to any caller
+      // that reads error_code before ok.
+      error_code: null,
+      staged: true,
+      queue_item_id: null,
+      position: null,
+      my_requests: stagedRow.payload ?? null,
+    }, 200);
+  }
+
+  // Whatever the outcome, hand back the guest's full picture so the page can
+  // render "#N in the queue" and "My Requests" from one response.
+  const myRequests = await readMyRequests(db(), claims.pid, claims.did);
+
   const status = row.ok ? 200 : row.error_code === 'rate_limited' ? 429 : 409;
-  return json(req, row, status);
+  return json(req, { ...row, my_requests: myRequests.payload }, status);
 }
 
 async function handleStatus(req: Request, claims: GuestClaims) {
   const supabase = db();
+
+  // Promotion rides on the poll: any guest with the venue open keeps every
+  // other guest's queue moving, so a staged song does not depend on the guest
+  // who staged it still having the page open.
+  await promoteStaged(supabase, claims.pid);
 
   const [active, snapshot, settings] = await Promise.all([
     supabase.rpc('guest_active_request', { p_player_id: claims.pid, p_device_id: claims.did }),
@@ -551,6 +838,8 @@ async function handleStatus(req: Request, claims: GuestClaims) {
   const settingsRow = settings.data as { max_active_requests_per_device?: number | null } | null;
   const maxActive = Math.max(1, Number(settingsRow?.max_active_requests_per_device ?? 1));
 
+  const myRequests = await readMyRequests(supabase, claims.pid, claims.did);
+
   return json(req, {
     ok: true,
     active_count: activeCount,
@@ -565,6 +854,10 @@ async function handleStatus(req: Request, claims: GuestClaims) {
           }
         : null,
     queue: Array.isArray(snapshot.data) ? snapshot.data : [],
+    // EDIT FOUR/FIVE: staged songs and the guest's display name.
+    display_name: myRequests.display_name,
+    staged: myRequests.staged,
+    staged_limit: myRequests.staged_limit,
   });
 }
 
@@ -600,7 +893,10 @@ Deno.serve(async (req: Request) => {
 
   if (action === 'session') return await handleSession(req, body);
 
-  if (action === 'search' || action === 'request' || action === 'status') {
+  if (
+    action === 'search' || action === 'request' || action === 'status' ||
+    action === 'name' || action === 'mine' || action === 'unstage'
+  ) {
     const header = req.headers.get('authorization') ?? '';
     const token = header.toLowerCase().startsWith('bearer ') ? header.slice(7).trim() : '';
     const claims = token ? await verifyToken(token, SESSION_SECRET) : null;
@@ -608,6 +904,9 @@ Deno.serve(async (req: Request) => {
 
     if (action === 'search') return await handleSearch(req, claims, body);
     if (action === 'request') return await handleRequest(req, claims, body);
+    if (action === 'name') return await handleName(req, claims, body);
+    if (action === 'mine') return await handleMine(req, claims);
+    if (action === 'unstage') return await handleUnstage(req, claims, body);
     return await handleStatus(req, claims);
   }
 

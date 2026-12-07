@@ -11,8 +11,10 @@ interface SearchInputProps {
  * keyboard and its search key are available; `enterKeyHint` makes that key say
  * "search" on iOS and Android.
  *
- * The 17px font size is deliberate: anything below 16px makes iOS Safari zoom
- * the page on focus, which would break the layout mid-flow.
+ * The font size is deliberately generous, and never below 16px: anything
+ * smaller makes iOS Safari zoom the page on focus, which would break the layout
+ * mid-flow. It steps up on wider screens, where there is room to spare, rather
+ * than being fixed at the phone size everywhere.
  */
 export const SearchInput = forwardRef<HTMLInputElement, SearchInputProps>(function SearchInput(
   { value, onChange, disabled },
@@ -27,7 +29,7 @@ export const SearchInput = forwardRef<HTMLInputElement, SearchInputProps>(functi
         stroke="currentColor"
         strokeWidth="2"
         strokeLinecap="round"
-        className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-white/40"
+        className="pointer-events-none absolute left-4 top-1/2 h-6 w-6 -translate-y-1/2 text-white/40"
       >
         <circle cx="11" cy="11" r="7" />
         <path d="m20 20-3.5-3.5" />
@@ -47,7 +49,7 @@ export const SearchInput = forwardRef<HTMLInputElement, SearchInputProps>(functi
         onChange={(event) => onChange(event.target.value)}
         placeholder="Search for a song or artist"
         aria-label="Search for a song or artist"
-        className="h-14 w-full select-text rounded-2xl border border-white/15 bg-white/10 pl-12 pr-11 text-[17px] text-white placeholder:text-white/40 focus:border-amber-400/70 focus:outline-none focus:ring-2 focus:ring-amber-400/30 disabled:opacity-50 [&::-webkit-search-cancel-button]:hidden"
+        className="h-16 w-full select-text rounded-2xl border border-white/15 bg-white/10 pl-14 pr-14 text-[19px] text-white placeholder:text-[17px] placeholder:text-white/40 focus:border-amber-400/70 focus:outline-none focus:ring-2 focus:ring-amber-400/30 disabled:opacity-50 sm:h-[4.5rem] sm:text-[21px] sm:placeholder:text-[19px] [&::-webkit-search-cancel-button]:hidden"
       />
 
       {value.length > 0 && !disabled && (

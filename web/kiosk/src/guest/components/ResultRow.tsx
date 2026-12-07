@@ -7,7 +7,7 @@ interface ResultRowProps {
   onAdd: (result: GuestSearchResult) => void;
 }
 
-function formatDuration(seconds: number | null): string | null {
+export function formatDuration(seconds: number | null): string | null {
   if (!seconds || seconds <= 0) return null;
   const mins = Math.floor(seconds / 60);
   const secs = Math.floor(seconds % 60);
@@ -62,7 +62,7 @@ export function ResultRow({ result, disabled, submitting, onAdd }: ResultRowProp
         type="button"
         onClick={() => onAdd(result)}
         disabled={disabled || submitting}
-        className="h-11 shrink-0 rounded-xl bg-amber-400 px-4 text-[15px] font-bold text-black transition active:scale-95 disabled:opacity-40"
+        className="h-12 shrink-0 rounded-xl bg-amber-400 px-5 text-[16px] font-bold text-black transition active:scale-95 disabled:opacity-40 sm:text-[17px]"
       >
         {submitting ? 'Adding…' : 'Add'}
       </button>

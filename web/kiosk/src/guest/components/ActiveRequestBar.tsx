@@ -6,24 +6,37 @@ interface ActiveRequestBarProps {
   count: number;
   /** The operator-configured cap (`max_active_requests_per_device`). */
   maxActive: number;
+  /** EDIT FOUR: songs parked behind the active one, waiting their turn. */
+  stagedCount: number;
 }
 
 /**
  * Pinned to the bottom of the screen for as long as the guest has a song in
- * the queue. This is the single most important piece of feedback in the flow —
- * it is what stops a guest from tapping "Add" again.
+ * the queue: which song it is and how close it is to playing.
+ *
+ * Since EDIT FOUR an occupied slot no longer blocks a request, so this bar
+ * reports position rather than forbidding another tap; anything lined up
+ * behind it is summarised with a "+N lined up" chip.
  */
-export function ActiveRequestBar({ active, count, maxActive }: ActiveRequestBarProps) {
+export function ActiveRequestBar({
+  active,
+  count,
+  maxActive,
+  stagedCount,
+}: ActiveRequestBarProps) {
   const atLimit = count >= maxActive;
-  // At the default cap of 1 this is the venue-sign wording verbatim. A raised
-  // cap has to say how much room is left, or the guest never learns they may
-  // add another song.
-  const heading =
-    maxActive <= 1
-      ? 'You already have a request in the queue'
+  // EDIT FOUR: lead with where the song actually sits ("#5 in the queue"),
+  // because that is the question a guest asks. Position is 0-based from the
+  // server and shown 1-based, matching the "#N" chip in My Requests.
+  const position =
+    typeof active.position === 'number' && active.position >= 0 ? active.position + 1 : null;
+  const heading = position
+    ? `#${position} in the queue`
+    : maxActive <= 1
+      ? 'Your song is in the queue'
       : atLimit
         ? `You have ${count} of ${maxActive} requests in the queue`
-        : `You have ${count} of ${maxActive} requests — you can add ${maxActive - count} more`;
+        : `You have ${count} of ${maxActive} — you can add ${maxActive - count} more`;
 
   return (
     <div className="border-t border-amber-400/25 bg-amber-400/10 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
@@ -35,15 +48,18 @@ export function ActiveRequestBar({ active, count, maxActive }: ActiveRequestBarP
         </span>
 
         <div className="min-w-0 flex-1">
-          <p className="text-[14px] font-bold leading-snug text-amber-200">{heading}</p>
+          <p className="text-[15px] font-bold leading-snug text-amber-200">{heading}</p>
           <p className="truncate text-[13px] leading-snug text-white/60">
             {active.title}
             {active.artist ? ` — ${active.artist}` : ''}
-            {typeof active.position === 'number' && active.position >= 0
-              ? ` · #${active.position + 1} in line`
-              : ''}
           </p>
         </div>
+
+        {stagedCount > 0 && (
+          <span className="shrink-0 rounded-full bg-white/10 px-2 py-1 text-[11px] font-semibold text-white/70">
+            +{stagedCount} lined up
+          </span>
+        )}
       </div>
     </div>
   );
