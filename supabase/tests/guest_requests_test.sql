@@ -18,14 +18,15 @@ DELETE FROM public.queue WHERE player_id = '00000000-0000-0000-0000-000000000001
 DELETE FROM public.guest_requests WHERE player_id = '00000000-0000-0000-0000-000000000001';
 DELETE FROM public.guest_sessions WHERE player_id = '00000000-0000-0000-0000-000000000001';
 DELETE FROM public.guest_settings WHERE player_id = '00000000-0000-0000-0000-000000000001';
+DELETE FROM public.guest_search_settings WHERE player_id = '00000000-0000-0000-0000-000000000001';
 DELETE FROM public.r2_files WHERE bucket_name = 'guesttest';
 
-INSERT INTO public.r2_files (bucket_name, object_key, file_name, public_url, title, artist, duration) VALUES
-  ('guesttest','pool/01-song-title-1234.mp4','01-song-title-1234.mp4','https://x/1','Song Title 1234','The Band',201),
-  ('guesttest','pool/02-love-story.mp4','02-love-story.mp4','https://x/2','Love Story','Taylor',215),
-  ('guesttest','pool/03-karaoke-love.mp4','03-karaoke-love.mp4','https://x/3','Karaoke Love','Taylor',230),
-  ('guesttest','pool/04-lovely-day.mp4','04-lovely-day.mp4','https://x/4','Lovely Day','Bill',240),
-  ('guesttest','pool/05-song-title-99.mp4','05-song-title-99.mp4','https://x/5','Song Title 99','Other',180);
+INSERT INTO public.r2_files (bucket_name, object_key, file_name, public_url, title, artist, duration, youtube_id) VALUES
+  ('guesttest','pool/01-song-title-1234.mp4','01-song-title-1234.mp4','https://x/1','Song Title 1234','The Band',201,NULL),
+  ('guesttest','pool/02-love-story.mp4','02-love-story.mp4','https://x/2','Love Story','Taylor',215,NULL),
+  ('guesttest','pool/03-karaoke-love.mp4','03-karaoke-love.mp4','https://x/3','Karaoke Love','Taylor',230,NULL),
+  ('guesttest','pool/04-lovely-day.mp4','04-lovely-day.mp4','https://x/4','Lovely Day','Bill',240,NULL),
+  ('guesttest','pool/05-song-title-99.mp4','05-song-title-99.mp4','https://x/5','Song Title 99','Other',180,'yt99');
 
 INSERT INTO public.guest_settings (player_id, guest_requests_enabled, request_lane)
 VALUES ('00000000-0000-0000-0000-000000000001', true, 'priority');
@@ -78,6 +79,56 @@ SELECT pg_temp.assert(
 SELECT pg_temp.assert(
   (SELECT count(*) FROM public.guest_search_media('song title', false, 1, 0)) = 1,
   'limit honoured');
+
+-- ---------------------------------------- guest_search_settings (defaults)
+INSERT INTO public.guest_search_settings (player_id)
+VALUES ('00000000-0000-0000-0000-000000000001');
+SELECT pg_temp.assert(
+  (SELECT karaoke_enabled AND youtube_enabled FROM public.guest_search_settings
+    WHERE player_id = '00000000-0000-0000-0000-000000000001'),
+  'a settings row with no explicit switches leaves both sources on');
+DELETE FROM public.guest_search_settings WHERE player_id = '00000000-0000-0000-0000-000000000001';
+
+-- --------------------------------------- guest_search_library (inclusive)
+-- The difference from guest_search_media that matters: p_include_karaoke is
+-- inclusive, so true means "karaoke alongside everything else" rather than
+-- "karaoke only". These three assertions are the contract the guest-request
+-- function relies on.
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library('love', false, 25, 0)) = 1,
+  'include_karaoke false hides karaoke (Love Story only, got ' ||
+  (SELECT count(*)::text FROM public.guest_search_library('love', false, 25, 0)) || ')');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library('love', true, 25, 0)) = 2,
+  'include_karaoke true adds karaoke alongside regular tracks (got ' ||
+  (SELECT count(*)::text FROM public.guest_search_library('love', true, 25, 0)) || ')');
+SELECT pg_temp.assert(
+  (SELECT bool_and(NOT is_karaoke) FROM public.guest_search_library('love', false, 25, 0)),
+  'no karaoke rows leak through when include_karaoke is false');
+
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library('song title', false, 25, 0)) = 2,
+  'multi-token prefix search returns both Song Title tracks');
+SELECT pg_temp.assert(
+  (SELECT title FROM public.guest_search_library('song title', false, 25, 0) LIMIT 1)
+    = 'Song Title 1234',
+  'library search is ordered by title');
+SELECT pg_temp.assert(
+  (SELECT youtube_id FROM public.guest_search_library('song title 99', false, 25, 0) LIMIT 1)
+    = 'yt99',
+  'library search exposes youtube_id so a duplicate YouTube hit can be dropped');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library('lo', false, 25, 0)) = 0,
+  'too-short query returns nothing');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library(repeat('a', 200), false, 25, 0)) = 0,
+  'over-long query returns nothing');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library('song title', true, 1, 0)) = 1,
+  'limit honoured and clamped');
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_search_library('song title', true, 25, 1)) = 1,
+  'offset honoured');
 
 -- ------------------------------------------------- guest_queue_snapshot
 SELECT pg_temp.assert(
@@ -437,8 +488,8 @@ SELECT pg_temp.assert(
 SELECT pg_temp.assert(
   (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public' AND p.proname LIKE 'guest\_%'
-      AND has_function_privilege('service_role', p.oid, 'EXECUTE')) = 6,
-  'service_role can execute all six guest functions');
+      AND NOT has_function_privilege('service_role', p.oid, 'EXECUTE')) = 0,
+  'service_role can execute every guest function');
 
 SELECT pg_temp.assert(
   (SELECT count(*) FROM information_schema.role_table_grants

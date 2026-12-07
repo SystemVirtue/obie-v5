@@ -7,14 +7,32 @@
 const FUNCTIONS_URL = `${import.meta.env.VITE_SUPABASE_URL || ''}/functions/v1/guest-request`;
 const ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
+export type GuestSource = 'cloudflare' | 'youtube';
+
 export interface GuestSearchResult {
   id: string;
+  source: GuestSource;
+  /** What gets posted back on request; the server resolves it to a row. */
+  source_id: string;
   title: string;
   artist: string | null;
   duration: number | null;
   thumbnail: string | null;
-  public_url: string;
+  url: string;
+  public_url: string | null;
   is_karaoke: boolean;
+  youtube_id: string | null;
+}
+
+/** Which sources the venue has switched on. Guests can only narrow these. */
+export interface GuestSourceAvailability {
+  karaoke: boolean;
+  youtube: boolean;
+}
+
+export interface GuestSearchResponse {
+  results: GuestSearchResult[];
+  sources: GuestSourceAvailability;
 }
 
 export interface GuestActiveRequest {
@@ -40,6 +58,8 @@ export interface GuestSessionInfo {
   sessionMinutes: number;
   maxActiveRequests: number;
   requestLane: string;
+  /** Server-side source switches, so the page only offers what is available. */
+  sources: GuestSourceAvailability;
 }
 
 /** Every error the RPC or function can produce, plus transport failures. */
@@ -167,6 +187,37 @@ async function call(body: Record<string, unknown>, token?: string): Promise<Func
   return payload;
 }
 
+function normaliseResult(row: Record<string, unknown>): GuestSearchResult {
+  const url = String(row.url ?? row.public_url ?? '');
+  return {
+    id: String(row.id ?? ''),
+    source: row.source === 'youtube' ? 'youtube' : 'cloudflare',
+    // Functions deployed before YouTube existed returned only public_url, so
+    // fall back to it rather than posting an empty identifier.
+    source_id: String(row.source_id ?? row.public_url ?? ''),
+    title: String(row.title ?? ''),
+    artist: (row.artist as string | null) ?? null,
+    duration: (row.duration as number | null) ?? null,
+    thumbnail: (row.thumbnail as string | null) ?? null,
+    url,
+    public_url: (row.public_url as string | null) ?? null,
+    is_karaoke: row.is_karaoke === true,
+    youtube_id: (row.youtube_id as string | null) ?? null,
+  };
+}
+
+function normaliseSources(
+  raw: unknown,
+  fallback: GuestSourceAvailability
+): GuestSourceAvailability {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const value = raw as { karaoke_enabled?: unknown; youtube_enabled?: unknown };
+  return {
+    karaoke: value.karaoke_enabled !== false,
+    youtube: value.youtube_enabled === true,
+  };
+}
+
 /** Exchange a venue QR token for a time-limited session. */
 export async function startGuestSession(
   venueToken: string,
@@ -182,16 +233,30 @@ export async function startGuestSession(
     sessionMinutes: Number(settings.session_minutes ?? 180),
     maxActiveRequests: Number(settings.max_active_requests_per_device ?? 1),
     requestLane: String(settings.request_lane ?? 'priority'),
+    sources: normaliseSources(settings, { karaoke: true, youtube: false }),
   };
 }
 
+/**
+ * Search. The returned `sources` is what the server actually allowed, not what
+ * was asked for — a guest can only narrow the venue's switches, never widen
+ * them — so the caller can drop a chip the venue has just turned off.
+ */
 export async function searchMedia(
   token: string,
   query: string,
-  karaokeOnly: boolean
-): Promise<GuestSearchResult[]> {
-  const payload = await call({ action: 'search', q: query, karaoke: karaokeOnly }, token);
-  return Array.isArray(payload.results) ? (payload.results as GuestSearchResult[]) : [];
+  options: { karaoke: boolean; youtube: boolean }
+): Promise<GuestSearchResponse> {
+  const payload = await call(
+    { action: 'search', q: query, karaoke: options.karaoke, youtube: options.youtube },
+    token
+  );
+  return {
+    results: Array.isArray(payload.results)
+      ? (payload.results as Record<string, unknown>[]).map(normaliseResult)
+      : [],
+    sources: normaliseSources(payload.sources, { karaoke: true, youtube: false }),
+  };
 }
 
 export async function requestSong(
@@ -201,15 +266,16 @@ export async function requestSong(
   const payload = await call(
     {
       action: 'request',
-      // The R2 public URL is the stable identifier the edge function resolves
-      // back to a media_items row.
-      source_id: result.public_url,
+      // source_id is the stable identifier the edge function resolves back to a
+      // media_items row: the R2 public URL for library rows, youtube:<videoId>
+      // for YouTube rows.
+      source_id: result.source_id,
       title: result.title,
       artist: result.artist,
-      url: result.public_url,
+      url: result.url,
       duration: result.duration,
       thumbnail: result.thumbnail,
-      source_type: 'cloudflare',
+      source_type: result.source,
     },
     token
   );

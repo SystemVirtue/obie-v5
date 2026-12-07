@@ -10,6 +10,7 @@ import {
   type GuestActiveRequest,
   type GuestQueueRow,
   type GuestSearchResult,
+  type GuestSourceAvailability,
 } from './api';
 import {
   clearSession,
@@ -51,7 +52,14 @@ export function GuestApp() {
   const [maxActive, setMaxActive] = useState(1);
 
   const [query, setQuery] = useState('');
-  const [karaokeOnly, setKaraokeOnly] = useState(false);
+  // Guest intent. Both default to showing everything the venue offers; the
+  // effective flags below are what actually reaches the server.
+  const [includeKaraoke, setIncludeKaraoke] = useState(true);
+  const [includeYouTube, setIncludeYouTube] = useState(true);
+  const [sources, setSources] = useState<GuestSourceAvailability>({
+    karaoke: true,
+    youtube: false,
+  });
   const [results, setResults] = useState<GuestSearchResult[]>([]);
   const [searching, setSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
@@ -72,6 +80,19 @@ export function GuestApp() {
   const showToast = useCallback((message: string, tone: ToastState['tone'] = 'error') => {
     setToast({ message, tone });
   }, []);
+
+  /** Adopt the server's view of which sources exist, without churning state. */
+  const applySources = useCallback((next: GuestSourceAvailability) => {
+    setSources((current) =>
+      current.karaoke === next.karaoke && current.youtube === next.youtube ? current : next
+    );
+  }, []);
+
+  // A guest can only narrow what the venue allows, never widen it. The server
+  // ANDs the same flags, so this is a mirror for the UI rather than the
+  // enforcement point — but it keeps the chips honest and the query consistent.
+  const effectiveKaraoke = includeKaraoke && sources.karaoke;
+  const effectiveYouTube = includeYouTube && sources.youtube;
 
   /** End the visit: drop the session *and* the cached venue token. */
   const endVisit = useCallback(() => {
@@ -102,6 +123,7 @@ export function GuestApp() {
       saveSession(next.token, next.expiresAt);
       setSession(next);
       setMaxActive(info.maxActiveRequests);
+      applySources(info.sources);
       setPhase('ready');
       return true;
     } catch (error) {
@@ -124,7 +146,7 @@ export function GuestApp() {
       setPhase('needs-venue');
       return false;
     }
-  }, [showToast]);
+  }, [applySources, showToast]);
 
   /* ------------------------------------------------------------- bootstrap */
 
@@ -232,10 +254,17 @@ export function GuestApp() {
     const handle = window.setTimeout(() => {
       void (async () => {
         try {
-          const found = await searchMedia(session.token, trimmed, karaokeOnly);
+          const { results: found, sources: nextSources } = await searchMedia(
+            session.token,
+            trimmed,
+            { karaoke: effectiveKaraoke, youtube: effectiveYouTube }
+          );
           if (searchGeneration.current !== generation) return;
           setResults(found);
           setHasSearched(true);
+          // The venue can change a switch mid-session, so adopt whatever the
+          // server reports and let the chips follow it.
+          applySources(nextSources);
         } catch (error) {
           if (searchGeneration.current !== generation) return;
           setResults([]);
@@ -252,7 +281,7 @@ export function GuestApp() {
     }, SEARCH_DEBOUNCE_MS);
 
     return () => window.clearTimeout(handle);
-  }, [query, karaokeOnly, phase, session, refreshStatus, showToast]);
+  }, [query, effectiveKaraoke, effectiveYouTube, phase, session, refreshStatus, showToast, applySources]);
 
   /* -------------------------------------------------------- keyboard inset */
 
@@ -417,16 +446,22 @@ export function GuestApp() {
             {minutesLeft > 0 ? `${minutesLeft} min left` : 'Session ending'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setKaraokeOnly((value) => !value)}
-          aria-pressed={karaokeOnly}
-          className={`h-9 rounded-full px-3 text-[12px] font-bold uppercase tracking-wide transition ${
-            karaokeOnly ? 'bg-amber-400 text-black' : 'bg-white/10 text-white/60'
-          }`}
-        >
-          Karaoke
-        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          {sources.karaoke && (
+            <SourceChip
+              label="Karaoke"
+              on={includeKaraoke}
+              onToggle={() => setIncludeKaraoke((value) => !value)}
+            />
+          )}
+          {sources.youtube && (
+            <SourceChip
+              label="YouTube"
+              on={includeYouTube}
+              onToggle={() => setIncludeYouTube((value) => !value)}
+            />
+          )}
+        </div>
       </header>
 
       <div className="px-4">
@@ -509,6 +544,35 @@ function VenueMark() {
     >
       {VENUE_NAME}
     </p>
+  );
+}
+
+/**
+ * Source switch. Reads as ON when the source is included, so a guest can tell
+ * at a glance whether karaoke or YouTube results are part of their search.
+ * Only rendered for sources the venue has left enabled.
+ */
+function SourceChip({
+  label,
+  on,
+  onToggle,
+}: {
+  label: string;
+  on: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      aria-pressed={on}
+      aria-label={`${label} results: ${on ? 'on' : 'off'}`}
+      className={`h-9 rounded-full px-3 text-[12px] font-bold uppercase tracking-wide transition ${
+        on ? 'bg-amber-400 text-black' : 'bg-white/10 text-white/60'
+      }`}
+    >
+      {label}
+    </button>
   );
 }
 

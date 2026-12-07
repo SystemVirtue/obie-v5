@@ -26,6 +26,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ✨ `scripts/check-additive-migration.mjs` to fail CI if the migration ever
   touches pre-existing schema
 - ✨ Playwright suites for the guest HTTP contract and phone-sized UI flows
+- ✨ Admin control **Settings → Kiosk → Guest QR Mode → "Allow QR-Code Scan /
+  Requests"**, which turns guest requesting on and off live, with no redeploy
+  and no re-scan for guests already connected. Backed by a new admin-gated
+  `guest-admin` edge function, because `guest_settings` is `service_role`-only
+  and the admin app cannot reach the table directly
+- ✨ **Guest search now covers the venue catalogue *and* YouTube.** Results are
+  ordered venue-first (Cloudflare/R2), then YouTube, and a YouTube hit that
+  duplicates a track the venue already owns is dropped — so the same song never
+  appears twice. Matching is by YouTube id when the library row carries one,
+  otherwise by a normalised title signature plus a compatible-artist check
+  (`supabase/functions/_shared/search-merge.ts`)
+- ✨ Two server-enforced source switches, **Settings → Kiosk → Guest QR Mode →
+  "Show Karaoke / Lyrics Media"** and **"Show YouTube Results"**, backed by the
+  new `guest_search_settings` table and a `set_search_source` action on
+  `guest-admin`. Guests may only *narrow* what the venue allows: the guest page
+  renders its source chips from the server-reported `sources`, and
+  `guest-request` re-clamps every search against the venue flags and re-reports
+  them, so an operator change lands on a guest's next keystroke with no re-scan
+- ✨ Migration `20261208000000_guest_search_sources.sql`: `guest_search_settings`
+  plus `guest_search_library(...)`, additive and `guest_*`-prefixed. The new
+  function exists rather than editing `guest_search_media` because the migration
+  guard makes function bodies write-once; `guest_search_media` is left in place
+  and documented as superseded
+- ✨ `supabase/functions/_shared/search-merge.ts` with 13 Deno unit tests
+
+### Changed
+
+- 🔧 The venue QR code now encodes
+  `https://djamms-kiosk.onrender.com/?mode=guest&v=outsideobie`
+- 🔧 **Karaoke filtering in guest search is now inclusive.** The old
+  `guest_search_media(p_karaoke)` flag was exclusive (`p_karaoke = true` meant
+  *karaoke only*). `guest_search_library(p_include_karaoke)` means *karaoke
+  alongside everything else*, which is what the guest "Karaoke" switch was
+  always understood to do: **on** = include karaoke, **off** = hide karaoke and
+  show everything else
+- 🔧 `guest-request` now searches `guest_search_library` and merges an optional
+  `youtube-scraper` call, and its `search` response carries a `sources` object
+  so the client can mirror the venue's switches. A `guest_search_settings` read
+  failure (including the table not existing because the function was deployed
+  ahead of the migration) degrades to venue-catalogue-only — the pre-YouTube
+  behaviour — rather than erroring
 
 This is additive: with `?mode=guest` absent the kiosk, admin and player behave
 exactly as before. See `docs/guest-requests/`.

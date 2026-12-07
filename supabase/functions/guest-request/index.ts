@@ -15,11 +15,18 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { signToken, timingSafeEqual, verifyToken, type GuestClaims } from './token.ts';
+import {
+  looksLikeKaraoke,
+  mergeSearchResults,
+  type SearchResult,
+} from '../_shared/search-merge.ts';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MIN_SECRET_LENGTH = 32;
 const MAX_QUERY_LENGTH = 100;
 const MIN_QUERY_LENGTH = 3;
+/** Sources a guest may request from. media_items.source_type has no CHECK. */
+const GUEST_SOURCE_TYPES = ['cloudflare', 'youtube'];
 
 function env(name: string): string {
   return (Deno.env.get(name) ?? '').trim();
@@ -133,6 +140,46 @@ async function resolveVenue(
   return null;
 }
 
+interface GuestSearchSettings {
+  karaoke_enabled: boolean;
+  youtube_enabled: boolean;
+}
+
+/**
+ * Source availability for a venue, read from guest_search_settings.
+ *
+ * A missing row means "use the defaults" (both sources available), which is the
+ * opposite of guest_settings where a missing row disables guest mode. Guest
+ * mode itself is still gated only by guest_settings.guest_requests_enabled.
+ *
+ * A read failure — including the table not existing yet, if this function is
+ * deployed ahead of the migration — falls back to Cloudflare only, which is
+ * exactly the behaviour guests had before YouTube was added. Degrading that way
+ * keeps a configuration problem from turning into a broken kiosk.
+ */
+async function resolveSearchSettings(
+  supabase: ReturnType<typeof db>,
+  playerId: string
+): Promise<GuestSearchSettings> {
+  const { data, error } = await supabase
+    .from('guest_search_settings')
+    .select('karaoke_enabled, youtube_enabled')
+    .eq('player_id', playerId)
+    .maybeSingle();
+
+  if (error) {
+    console.error('[guest-request] search settings read failed:', error.code ?? 'unknown');
+    return { karaoke_enabled: false, youtube_enabled: false };
+  }
+  if (!data) return { karaoke_enabled: true, youtube_enabled: true };
+
+  const row = data as { karaoke_enabled?: boolean | null; youtube_enabled?: boolean | null };
+  return {
+    karaoke_enabled: row.karaoke_enabled !== false,
+    youtube_enabled: row.youtube_enabled !== false,
+  };
+}
+
 /** Fire-and-forget housekeeping; never affects the response. */
 function opportunisticallyPurge(supabase: ReturnType<typeof db>): void {
   if (Math.random() > 0.05) return;
@@ -178,6 +225,7 @@ async function handleSession(req: Request, body: Record<string, unknown>) {
 
   const { settings } = venue;
   const ipHash = await sha256Hex(`${clientIp(req)}:${settings.player_id}`);
+  const sources = await resolveSearchSettings(supabase, settings.player_id);
 
   // Flood protection: cap how many sessions one address can open per hour.
   if (settings.flood_limit_per_hour > 0) {
@@ -255,8 +303,112 @@ async function handleSession(req: Request, body: Record<string, unknown>) {
       session_minutes: settings.session_minutes,
       max_active_requests_per_device: settings.max_active_requests_per_device,
       request_lane: settings.request_lane,
+      // Lets the guest page render only the source switches the venue allows.
+      search_karaoke_enabled: sources.karaoke_enabled,
+      search_youtube_enabled: sources.youtube_enabled,
     },
   });
+}
+
+interface LibraryRow {
+  id: string;
+  title: string;
+  artist: string | null;
+  duration: number | null;
+  thumbnail: string | null;
+  public_url: string | null;
+  is_karaoke: boolean | null;
+  youtube_id: string | null;
+}
+
+interface ScraperVideo {
+  id?: string;
+  title?: string;
+  artist?: string;
+  duration?: number;
+  thumbnail?: string;
+  thumbnailUrl?: string;
+  url?: string;
+}
+
+/**
+ * Map a guest_search_library row into the shape the guest page consumes.
+ *
+ * source_id stays the R2 public URL for library rows: that is the identifier
+ * guest_request_song already resolves back to a media_items row, so the
+ * request path is byte-for-byte what it was before YouTube existed.
+ */
+function mapLibraryRow(row: LibraryRow): SearchResult {
+  const url = row.public_url ?? '';
+  return {
+    id: row.id,
+    source: 'cloudflare',
+    source_id: url,
+    source_type: 'cloudflare',
+    title: row.title,
+    artist: row.artist,
+    duration: row.duration,
+    thumbnail: row.thumbnail,
+    url,
+    public_url: row.public_url,
+    is_karaoke: row.is_karaoke === true,
+    youtube_id: row.youtube_id,
+  };
+}
+
+/**
+ * YouTube search, proxied through youtube-scraper exactly the way kiosk-handler
+ * does it so API-key rotation and the embeddability filter behave identically.
+ *
+ * Never throws: a YouTube outage or an exhausted API-key pool must not break
+ * guest search, which still has the venue's own library to serve.
+ */
+async function searchYouTube(query: string, limit: number): Promise<SearchResult[]> {
+  try {
+    const response = await fetch(`${SUPABASE_URL}/functions/v1/youtube-scraper`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
+      },
+      body: JSON.stringify({ query, type: 'search' }),
+    });
+
+    if (!response.ok) {
+      console.error('[guest-request] youtube search failed:', response.status);
+      return [];
+    }
+
+    const payload = (await response.json()) as { videos?: ScraperVideo[] };
+    const videos = Array.isArray(payload?.videos) ? payload.videos : [];
+
+    return videos
+      .filter((video) => typeof video.id === 'string' && video.id.length > 0)
+      .slice(0, limit)
+      .map((video) => {
+        const videoId = String(video.id);
+        const duration = Number(video.duration);
+        return {
+          id: `youtube:${videoId}`,
+          source: 'youtube' as const,
+          source_id: `youtube:${videoId}`,
+          source_type: 'youtube' as const,
+          title: String(video.title ?? '').slice(0, 300),
+          artist: video.artist ? String(video.artist).slice(0, 300) : null,
+          duration: Number.isFinite(duration) && duration > 0 ? Math.trunc(duration) : null,
+          thumbnail: video.thumbnail || video.thumbnailUrl || null,
+          url: video.url || `https://www.youtube.com/watch?v=${videoId}`,
+          public_url: null,
+          is_karaoke: looksLikeKaraoke(video.title),
+        };
+      });
+  } catch (error) {
+    console.error(
+      '[guest-request] youtube search error:',
+      error instanceof Error ? error.message : 'unknown'
+    );
+    return [];
+  }
 }
 
 async function handleSearch(req: Request, claims: GuestClaims, body: Record<string, unknown>) {
@@ -264,15 +416,25 @@ async function handleSearch(req: Request, claims: GuestClaims, body: Record<stri
   if (rawQuery.length < MIN_QUERY_LENGTH) return json(req, { ok: true, results: [] });
   if (rawQuery.length > MAX_QUERY_LENGTH) return badRequest(req, 'query too long');
 
-  const karaoke = body.karaoke === true;
   const limit = Number.isFinite(Number(body.limit)) ? Number(body.limit) : 25;
   const offset = Number.isFinite(Number(body.offset)) ? Number(body.offset) : 0;
+  const boundedLimit = Math.min(Math.max(Math.trunc(limit), 1), 25);
+  const boundedOffset = Math.max(Math.trunc(offset), 0);
 
-  const { data, error } = await db().rpc('guest_search_media', {
+  const supabase = db();
+  const sources = await resolveSearchSettings(supabase, claims.pid);
+
+  // A guest can only ever narrow what the venue allows, never widen it: both
+  // flags are ANDed with the server-side setting, so flipping a switch in the
+  // admin UI takes effect on the guest's next search with no redeploy.
+  const includeKaraoke = body.karaoke === true && sources.karaoke_enabled;
+  const includeYouTube = body.youtube === true && sources.youtube_enabled;
+
+  const { data, error } = await supabase.rpc('guest_search_library', {
     p_q: rawQuery,
-    p_karaoke: karaoke,
-    p_limit: Math.min(Math.max(Math.trunc(limit), 1), 25),
-    p_offset: Math.max(Math.trunc(offset), 0),
+    p_include_karaoke: includeKaraoke,
+    p_limit: boundedLimit,
+    p_offset: boundedOffset,
   });
 
   if (error) {
@@ -280,7 +442,23 @@ async function handleSearch(req: Request, claims: GuestClaims, body: Record<stri
     return json(req, { ok: false, error_code: 'server_error' }, 500);
   }
 
-  return json(req, { ok: true, results: data ?? [] });
+  const library = (Array.isArray(data) ? data : []).map((row) => mapLibraryRow(row as LibraryRow));
+
+  // The venue's own catalogue is always first, and any YouTube row it already
+  // covers is dropped, so a song never appears twice.
+  const youtube = includeYouTube
+    ? (await searchYouTube(rawQuery, boundedLimit)).filter(
+        (row) => includeKaraoke || !row.is_karaoke
+      )
+    : [];
+
+  return json(req, {
+    ok: true,
+    results: mergeSearchResults(library, youtube),
+    // Re-reported on every search so a mid-session change by the operator is
+    // reflected on the guest's next keystroke, without a re-scan.
+    sources,
+  });
 }
 
 async function handleRequest(req: Request, claims: GuestClaims, body: Record<string, unknown>) {
@@ -296,7 +474,11 @@ async function handleRequest(req: Request, claims: GuestClaims, body: Record<str
   const thumbnail = typeof body.thumbnail === 'string' ? body.thumbnail.slice(0, 1000) : null;
   const durationRaw = Number(body.duration);
   const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.trunc(durationRaw) : null;
-  const sourceType = typeof body.source_type === 'string' ? body.source_type.slice(0, 40) : 'cloudflare';
+  // Whitelisted: media_items.source_type has no CHECK constraint, so anything
+  // else would be stored verbatim. Unknown values fall back to the previous
+  // default rather than being rejected, so an older client keeps working.
+  const requestedType = typeof body.source_type === 'string' ? body.source_type.slice(0, 40) : '';
+  const sourceType = GUEST_SOURCE_TYPES.includes(requestedType) ? requestedType : 'cloudflare';
   const metadata = body.metadata && typeof body.metadata === 'object' ? body.metadata : null;
 
   const { data, error } = await db().rpc('guest_request_song', {

@@ -63,6 +63,49 @@ values ('20260524000000', 'guest_requests',
 on conflict (version) do nothing;
 ```
 
+### 1b. Apply the search-sources migration
+
+`20261208000000_guest_search_sources.sql` adds the source switches. It is
+separate from, and later than, the base migration above, and it follows the same
+rules: additive, `guest_*`-prefixed only, and safe to re-apply because each
+`CREATE FUNCTION` sits behind the same `to_regprocedure(…) IS NULL` guard.
+
+Applying it is **not** required for the deploy to be safe. If `guest-request` is
+deployed before this migration lands, its read of `guest_search_settings` fails
+and it degrades to venue-catalogue-only search — the pre-YouTube behaviour —
+rather than erroring. So this step can trail the function deploy.
+
+It adds:
+
+- `guest_search_settings` (`player_id`, `karaoke_enabled`, `youtube_enabled`),
+  RLS on, all privileges revoked from `PUBLIC`/`anon`/`authenticated`, granted
+  to `service_role` only;
+- `guest_search_library(p_q, p_include_karaoke, p_limit, p_offset)`, whose
+  karaoke flag is **inclusive**;
+- `COMMENT`s on both, marking `guest_search_media` as superseded.
+
+`guest_search_media` is deliberately left in place and untouched — the guards
+make function bodies write-once, so replacing it would need `DROP` +
+`CREATE`, and the additive-migration lint (`npm run lint:migration`) forbids
+both. The new name is the additive path.
+
+Apply it with the Management API rather than pasting, which avoids the
+`config.toml`/IPv6 problems in step 1 entirely:
+
+```bash
+set -a; . .env.local; set +a
+python3 <session-files>/sbq.py supabase/migrations/20261208000000_guest_search_sources.sql
+```
+
+Then record it, exactly as in step 1:
+
+```sql
+insert into supabase_migrations.schema_migrations (version, name, statements)
+values ('20261208000000', 'guest_search_sources',
+        array['-- applied via Management API; see docs/guest-requests/DEPLOYMENT_AND_ROLLBACK.md'])
+on conflict (version) do nothing;
+```
+
 ### 2. Set the session secret
 
 The function refuses to sign anything with a secret shorter than 32 characters
@@ -99,7 +142,33 @@ not a crash.
 Note the function imports `./token.ts` relatively, so a single-file paste into
 the Dashboard breaks it. Deploy the directory.
 
-### 4. Deploy the kiosk frontend
+It also imports `../_shared/search-merge.ts` (the Cloudflare-wins dedup engine,
+shared with the unit tests). The CLI's esbuild pass follows relative imports
+that escape the function directory and bundles them, so
+`functions deploy guest-request` is still correct — but it does mean the
+`_shared/` directory has to be present in the checkout you deploy from.
+
+### 4. Deploy the admin control
+
+The **Allow QR-Code Scan / Requests** switch in Admin → Settings → Kiosk is
+backed by a second edge function. It authenticates the signed-in admin (it is
+*not* `--no-verify-jwt`) and never exposes the venue token:
+
+```bash
+supabase functions deploy guest-admin --project-ref syccqoextpxifmumvxqw
+```
+
+Without this deploy the panel shows *"Failed to load guest mode"* and the switch
+is inert; guest requesting itself is unaffected.
+
+The same function backs the two search-source switches (**Show Karaoke / Lyrics
+Media**, **Show YouTube Results**), which is why they are inert on an older
+deploy: the panel hides them when `search_sources` is missing from the response,
+rather than showing switches that silently do nothing. Deploy this function
+*after* the step 1b migration, or the panel will report
+`search_sources_error`.
+
+### 5. Deploy the kiosk frontend
 
 The build only adds the `?mode=guest` branch: `App` renders `<KioskApp />`
 unchanged unless the query parameter is present. `/admin` and `/player` are
@@ -109,7 +178,7 @@ separate apps and are not touched. Rebuild and deploy as usual:
 npm run build:kiosk
 ```
 
-### 5. Create the venue settings row and token, then print the QR
+### 6. Create the venue settings row and token, then print the QR
 
 ```bash
 node scripts/guest-qr.mjs --confirm-production enable --max-active 1
@@ -121,10 +190,11 @@ node scripts/guest-qr.mjs --confirm-production show
 default single-request behaviour. Raising it later takes effect on each guest's
 next status poll, with no re-scan and no redeploy.
 
-### 6. Verify before printing anything
+### 7. Verify before printing anything
 
-Open `https://djamms-kiosk.onrender.com/?mode=guest&v=<token>` on a real phone and request
-one song. Then confirm the physical kiosk at `/` is unchanged.
+Open `https://djamms-kiosk.onrender.com/?mode=guest&v=outsideobie` on a real
+phone and request one song. Then confirm the physical kiosk at `/` is
+unchanged.
 
 ## Rollback
 
@@ -132,6 +202,9 @@ Order matters: turn the feature off *first* so live guests stop hitting the
 function while you still have a working deploy.
 
 ### Level 1 — kill switch (seconds, no deploy)
+
+Flip **Admin → Settings → Kiosk → Guest QR Mode → “Allow QR-Code Scan /
+Requests”** off. Or, without the admin app:
 
 ```sql
 UPDATE public.guest_settings
@@ -165,6 +238,22 @@ psql -f supabase/rollbacks/20260524000000_guest_requests_down.sql
 Drops the 6 functions, 4 tables, RLS policies and grants in dependency order.
 This was verified byte-identically reversible: up → down → up leaves the schema
 exactly as the up migration creates it.
+
+If the search-sources migration was applied, roll it back too — **before** the
+base rollback, since it is the later migration:
+
+```bash
+psql -f supabase/rollbacks/20261208000000_guest_search_sources_down.sql
+```
+
+It drops only `guest_search_library` and `guest_search_settings`, and leaves
+`guest_search_media` alone on purpose. `guest-request` calls
+`guest_search_library`, so redeploy the previous function build first (or expect
+search to fail) — the rollback file says the same thing in its header.
+
+You rarely need either file: the two source switches are themselves a
+no-deploy rollback, because turning **Show YouTube Results** off returns guest
+search to exactly its pre-YouTube behaviour while the tables stay in place.
 
 Note this drops `guest_requests` history. If you want to keep a record of what
 guests requested, copy it out first — the rows are also visible in `queue`
