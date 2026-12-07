@@ -630,7 +630,16 @@ export function GuestApp() {
       />
 
       <NamePrompt
-        open={session !== null && displayName === null && !nameDismissed && !confirming}
+        // Deliberately not on load: asking before the guest has done anything
+        // pops a keyboard over the search box and gets in the way. The name
+        // only earns its place once there is a request to attach it to.
+        open={
+          session !== null &&
+          displayName === null &&
+          !nameDismissed &&
+          !confirming &&
+          (active !== null || staged.length > 0)
+        }
         submitting={savingName}
         onSubmit={handleSaveName}
         onSkip={() => setNameDismissed(true)}
