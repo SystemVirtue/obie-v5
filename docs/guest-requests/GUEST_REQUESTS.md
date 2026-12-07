@@ -2,7 +2,7 @@
 
 A guest scans a QR code at the venue, lands on the kiosk URL with
 `?mode=guest`, searches the Cloudflare R2 library with their own phone keyboard,
-and puts one song into the live queue — without credits, without freeplay, and
+and puts a song into the live queue — without credits, without freeplay, and
 without touching the physical kiosk.
 
 This feature is **additive**. It is reachable only from its own URL, its own
@@ -21,16 +21,17 @@ kiosk renders exactly the code it rendered before.
    millisecond range.
 4. The guest taps **Add**. The song is enqueued in the configured lane
    (default `priority`, which is the front of the queue).
-5. While one request is live the Add buttons are disabled and the app says
-   *"You already have a request in the queue"*. When the song plays, or an
-   admin removes it, the guest may request again.
+5. While the device is at its request limit (default: one live request) the Add
+   buttons are disabled. At the default cap the app says *"You already have a
+   request in the queue"*; above it, it says how many of the allowance are in
+   use. When the song plays, or an admin removes it, the guest may request again.
 
 ## Safety properties
 
 | Property | How it is enforced |
 |---|---|
 | Time limit | `guest_settings.session_minutes` (1–180), signed into the session token |
-| One active request per device | `guest_active_request()` — "active" means the `queue` row still exists and `played_at IS NULL` |
+| Active requests per device | `guest_request_song()` counts the device's unplayed rows and refuses at `max_active_requests_per_device` (default `1`, adjustable). "Active" means the `queue` row still exists and `played_at IS NULL` |
 | Per-device rate limit | `rate_limit_count` per `rate_limit_window_seconds` (`0` = unlimited) |
 | Double-tap | `pg_advisory_xact_lock` in namespace `861421`, chosen so it can never collide with `queue_add`'s `hashtext('queue_'||id)` lock |
 | Player offline | The request is refused unless `players.status = 'online'` and the heartbeat is under 30 s old |
@@ -74,10 +75,33 @@ do not commit or paste them into an issue.
 | `session_minutes` | `180` | Session lifetime, `CHECK (1..180)` |
 | `rate_limit_count` | `3` | Requests per device per window, `0` = unlimited |
 | `rate_limit_window_seconds` | `600` | Window length |
-| `max_active_requests_per_device` | `1` | Must be ≥ 1 |
+| `max_active_requests_per_device` | `1` | Enforced cap on unplayed requests per device, `CHECK (>= 1)` |
 | `request_lane` | `priority` | `priority` or `normal` |
 | `flood_limit_per_hour` | `120` | Venue-wide ceiling, `0` = unlimited |
 | `venue_token` / `previous_venue_token` | — | Current and previous generation |
+
+### The per-device request cap
+
+`max_active_requests_per_device` is **enforced** inside `guest_request_song`: it
+counts the device's rows in `guest_requests` whose `queue_item_id` is still
+unplayed and refuses a new request with `request_already_active` once the count
+reaches the cap. Raise it to let a guest line up more than one song; the cap
+applies to new requests only, so lowering it never removes anything already
+queued.
+
+The value is read live, not cached in the session token:
+
+- `guest_request_song` reads the current `guest_settings` row on every request.
+- The `status` action re-reads it on every poll and returns it as `max_active`,
+  so the guest's "N of M requests" line and the disabled Add button update on
+  the next poll after an operator changes it — no re-scan, no re-login.
+- A missing `guest_settings` row, or a missing column, falls back to `1`.
+
+Set it with the QR tool, which validates `>= 1`:
+
+```bash
+node scripts/guest-qr.mjs settings --max-active 3
+```
 
 ## Tests
 

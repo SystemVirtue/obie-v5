@@ -328,9 +328,14 @@ async function handleRequest(req: Request, claims: GuestClaims, body: Record<str
 async function handleStatus(req: Request, claims: GuestClaims) {
   const supabase = db();
 
-  const [active, snapshot] = await Promise.all([
+  const [active, snapshot, settings] = await Promise.all([
     supabase.rpc('guest_active_request', { p_player_id: claims.pid, p_device_id: claims.did }),
     supabase.rpc('guest_queue_snapshot', { p_player_id: claims.pid }),
+    supabase
+      .from('guest_settings')
+      .select('max_active_requests_per_device')
+      .eq('player_id', claims.pid)
+      .maybeSingle(),
   ]);
 
   if (active.error) {
@@ -341,11 +346,42 @@ async function handleStatus(req: Request, claims: GuestClaims) {
     console.error('[guest-request] queue_snapshot failed:', snapshot.error.code ?? 'unknown');
     return json(req, { ok: false, error_code: 'server_error' }, 500);
   }
+  // A settings read failure must not break the poll: log it and fall back to
+  // the default cap of 1, which is the safe direction (never over-permissive).
+  if (settings.error) {
+    console.error('[guest-request] settings read failed:', settings.error.code ?? 'unknown');
+  }
 
-  const activeRows = Array.isArray(active.data) ? active.data : [];
+  const rows = Array.isArray(active.data) ? active.data : active.data ? [active.data] : [];
+  const row = (rows[0] ?? null) as {
+    active_count?: number;
+    title?: string | null;
+    artist?: string | null;
+    position?: number | null;
+    queue_type?: string | null;
+  } | null;
+
+  const activeCount = Math.max(0, Number(row?.active_count ?? 0));
+
+  // Read live rather than trusting the token: an operator raising the cap then
+  // takes effect on the next poll, without the guest re-scanning the QR.
+  // Missing settings fall back to 1, matching the SQL default.
+  const settingsRow = settings.data as { max_active_requests_per_device?: number | null } | null;
+  const maxActive = Math.max(1, Number(settingsRow?.max_active_requests_per_device ?? 1));
+
   return json(req, {
     ok: true,
-    active: activeRows[0] ?? null,
+    active_count: activeCount,
+    max_active: maxActive,
+    active:
+      activeCount > 0 && row
+        ? {
+            title: row.title ?? '',
+            artist: row.artist ?? null,
+            position: row.position ?? null,
+            queue_type: row.queue_type ?? null,
+          }
+        : null,
     queue: Array.isArray(snapshot.data) ? snapshot.data : [],
   });
 }

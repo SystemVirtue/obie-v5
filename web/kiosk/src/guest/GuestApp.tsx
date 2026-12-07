@@ -56,6 +56,7 @@ export function GuestApp() {
 
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [active, setActive] = useState<GuestActiveRequest | null>(null);
+  const [activeCount, setActiveCount] = useState(0);
   const [queue, setQueue] = useState<GuestQueueRow[]>([]);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [msLeft, setMsLeft] = useState(0);
@@ -76,6 +77,7 @@ export function GuestApp() {
     clearVenueToken();
     setSession(null);
     setActive(null);
+    setActiveCount(0);
     setQueue([]);
     setPhase('expired');
   }, []);
@@ -143,8 +145,15 @@ export function GuestApp() {
 
   const refreshStatus = useCallback(async (token: string) => {
     try {
-      const { active: nextActive, queue: nextQueue } = await fetchGuestStatus(token);
+      const {
+        active: nextActive,
+        activeCount: nextCount,
+        maxActive: nextMax,
+        queue: nextQueue,
+      } = await fetchGuestStatus(token);
       setActive(nextActive);
+      setActiveCount(nextCount);
+      setMaxActive(nextMax);
       setQueue(nextQueue);
     } catch (error) {
       if (!(error instanceof GuestError)) return;
@@ -288,6 +297,9 @@ export function GuestApp() {
           position,
           queue_type: null,
         });
+        // Optimistic so the button disables immediately; refreshStatus below
+        // replaces this with the server's authoritative count.
+        setActiveCount((count) => count + 1);
         showToast(
           typeof position === 'number' && position >= 0
             ? `Added — you're #${position + 1} in line`
@@ -302,8 +314,10 @@ export function GuestApp() {
           return;
         }
 
-        if (error.code === 'request_already_active' && error.active) {
-          setActive(error.active);
+        if (error.code === 'request_already_active') {
+          if (error.active) setActive(error.active);
+          // The cap was reached server-side; resync so the count matches.
+          void refreshStatus(session.token);
         }
         if (error.code === 'session_expired') {
           void refreshStatus(session.token);
@@ -383,7 +397,7 @@ export function GuestApp() {
     );
   }
 
-  const atRequestLimit = active !== null && maxActive <= 1;
+  const atRequestLimit = activeCount >= maxActive;
   const canAdd = !atRequestLimit && pendingId === null;
   const belowMin = query.trim().length > 0 && query.trim().length < MIN_QUERY_LENGTH;
   const minutesLeft = Math.max(0, Math.ceil(msLeft / 60_000));
@@ -471,7 +485,7 @@ export function GuestApp() {
           </div>
         )}
         {active ? (
-          <ActiveRequestBar active={active} />
+          <ActiveRequestBar active={active} count={activeCount} maxActive={maxActive} />
         ) : (
           <div className="pb-[max(0.75rem,env(safe-area-inset-bottom))]" />
         )}

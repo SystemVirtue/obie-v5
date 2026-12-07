@@ -308,6 +308,97 @@ SELECT pg_temp.assert(
      '22222222-2222-2222-2222-222222222222')) = 'Lovely Day',
   'guest_active_request returns the active song');
 
+-- --------------------------------- adjustable per-device request cap
+-- Headroom in the lane, so capacity is never what blocks these requests.
+UPDATE public.player_settings SET priority_queue_limit = 10
+ WHERE player_id = '00000000-0000-0000-0000-000000000001';
+DELETE FROM public.guest_requests WHERE player_id = '00000000-0000-0000-0000-000000000001';
+DELETE FROM public.queue WHERE player_id = '00000000-0000-0000-0000-000000000001';
+UPDATE public.guest_settings SET max_active_requests_per_device = 1
+ WHERE player_id = '00000000-0000-0000-0000-000000000001';
+
+-- Idle: still exactly one row, so the client never handles a missing row.
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM public.guest_active_request(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222')) = 1,
+  'guest_active_request returns exactly one row when idle');
+SELECT pg_temp.assert(
+  (SELECT active_count FROM public.guest_active_request(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222')) = 0,
+  'idle active_count is 0');
+SELECT pg_temp.assert(
+  (SELECT title FROM public.guest_active_request(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222')) IS NULL,
+  'idle active details are null');
+
+-- Cap of 1 (the default): one request, then blocked.
+SELECT pg_temp.assert(
+  (SELECT ok FROM public.guest_request_song(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222',
+     '11111111-1111-1111-1111-111111111111',
+     'cloudflare:guesttest/pool/01-song-title-1234.mp4',
+     'Song Title 1234','The Band','https://x/1',201,NULL)),
+  'cap 1: first request allowed');
+SELECT pg_temp.assert(
+  (SELECT active_count FROM public.guest_active_request(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222')) = 1,
+  'active_count is 1 while under a cap of 1');
+SELECT pg_temp.assert(
+  (SELECT error_code FROM public.guest_request_song(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222',
+     '11111111-1111-1111-1111-111111111111',
+     'cloudflare:guesttest/pool/02-love-story.mp4',
+     'Love Story','Taylor','https://x/2',215,NULL)) = 'request_already_active',
+  'cap 1: second request blocked');
+
+-- Raising the cap applies to the very next request, with no re-scan.
+UPDATE public.guest_settings SET max_active_requests_per_device = 2
+ WHERE player_id = '00000000-0000-0000-0000-000000000001';
+SELECT pg_temp.assert(
+  (SELECT ok FROM public.guest_request_song(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222',
+     '11111111-1111-1111-1111-111111111111',
+     'cloudflare:guesttest/pool/02-love-story.mp4',
+     'Love Story','Taylor','https://x/2',215,NULL)),
+  'cap 2: second request now allowed');
+SELECT pg_temp.assert(
+  (SELECT active_count FROM public.guest_active_request(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222')) = 2,
+  'active_count tracks both waiting requests');
+SELECT pg_temp.assert(
+  (SELECT title FROM public.guest_active_request(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222')) = 'Song Title 1234',
+  'active details name the request closest to playing');
+SELECT pg_temp.assert(
+  (SELECT error_code FROM public.guest_request_song(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222',
+     '11111111-1111-1111-1111-111111111111',
+     'cloudflare:guesttest/pool/03-karaoke-love.mp4',
+     'Karaoke Love','Taylor','https://x/3',230,NULL)) = 'request_already_active',
+  'cap 2: third request blocked');
+
+-- Lowering the cap is enforced immediately too.
+UPDATE public.guest_settings SET max_active_requests_per_device = 1
+ WHERE player_id = '00000000-0000-0000-0000-000000000001';
+SELECT pg_temp.assert(
+  (SELECT error_code FROM public.guest_request_song(
+     '00000000-0000-0000-0000-000000000001',
+     '22222222-2222-2222-2222-222222222222',
+     '11111111-1111-1111-1111-111111111111',
+     'cloudflare:guesttest/pool/03-karaoke-love.mp4',
+     'Karaoke Love','Taylor','https://x/3',230,NULL)) = 'request_already_active',
+  'cap lowered to 1 blocks immediately');
+
 -- -------------------------------------------------- guest_purge_old_rows
 SELECT pg_temp.assert(
   public.guest_purge_old_rows(100) >= 0,

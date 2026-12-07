@@ -374,7 +374,11 @@ BEGIN
         v_settings       public.guest_settings%ROWTYPE;
         v_session        public.guest_sessions%ROWTYPE;
         v_online         BOOLEAN;
-        v_active         RECORD;
+        v_active_limit   INTEGER;
+        v_active_count   INTEGER;
+        v_active_title   TEXT;
+        v_active_artist  TEXT;
+        v_active_pos     INTEGER;
         v_dup            BOOLEAN;
         v_window_start   TIMESTAMPTZ;
         v_window_first   TIMESTAMPTZ;
@@ -433,22 +437,31 @@ BEGIN
           RETURN;
         END IF;
 
-        -- 4. One active request per device: active == queue row still present
-        --    and not yet played. Covers skip, admin removal, clear, playback.
-        SELECT gr.queue_item_id, mi.title, mi.artist, q.position
-          INTO v_active
+        -- 4. Per-device active request cap. "Active" means the queue row still
+        --    exists and has not played yet, so the allowance self-clears on
+        --    playback, skip, admin removal or clear. The cap is configurable
+        --    via guest_settings.max_active_requests_per_device; a NULL or
+        --    sub-1 value falls back to 1 so the default is always safe.
+        v_active_limit := greatest(coalesce(v_settings.max_active_requests_per_device, 1), 1);
+
+        -- count(*) OVER () is evaluated over the whole active set before LIMIT,
+        -- so one pass yields both the total and the details of the request
+        -- closest to playing. Order by position, not created_at: requests made
+        -- in the same transaction share now(), which would tie.
+        SELECT coalesce(count(*) OVER (), 0)::INTEGER, mi.title, mi.artist, q.position
+          INTO v_active_count, v_active_title, v_active_artist, v_active_pos
         FROM public.guest_requests gr
         JOIN public.queue q ON q.id = gr.queue_item_id
         JOIN public.media_items mi ON mi.id = gr.media_item_id
         WHERE gr.player_id = p_player_id
           AND gr.device_id = p_device_id
           AND q.played_at IS NULL
-        ORDER BY gr.created_at DESC
+        ORDER BY q.position ASC, gr.created_at DESC
         LIMIT 1;
 
-        IF FOUND THEN
+        IF coalesce(v_active_count, 0) >= v_active_limit THEN
           RETURN QUERY SELECT false, 'request_already_active'::TEXT, NULL::UUID, NULL::INTEGER,
-                              v_active.title, v_active.artist, v_active.position, NULL::INTEGER;
+                              v_active_title, v_active_artist, v_active_pos, NULL::INTEGER;
           RETURN;
         END IF;
 
@@ -572,7 +585,10 @@ $outer$;
 
 -- ---------------------------------------------------------------------------
 -- 10. guest_active_request — read-only lookup used by the status action.
---     service_role only; returns the caller's active request or no rows.
+--     service_role only; always returns exactly one row carrying the active
+--     request count plus the details of the request closest to playing (all
+--     NULL when there is none), so a client can compare against
+--     max_active_requests_per_device.
 -- ---------------------------------------------------------------------------
 DO $outer$
 BEGIN
@@ -580,6 +596,7 @@ BEGIN
     EXECUTE $fn$
       CREATE FUNCTION public.guest_active_request(p_player_id UUID, p_device_id UUID)
       RETURNS TABLE (
+        active_count INTEGER,
         title TEXT,
         artist TEXT,
         "position" INTEGER,
@@ -591,15 +608,25 @@ BEGIN
       SET statement_timeout = '3s'
       STABLE
       AS $body$
-        SELECT mi.title, mi.artist, q.position, q.type
-        FROM public.guest_requests gr
-        JOIN public.queue q ON q.id = gr.queue_item_id
-        JOIN public.media_items mi ON mi.id = gr.media_item_id
-        WHERE gr.player_id = p_player_id
-          AND gr.device_id = p_device_id
-          AND q.played_at IS NULL
-        ORDER BY gr.created_at DESC
-        LIMIT 1;
+        WITH active AS (
+          SELECT mi.title AS title,
+                 mi.artist AS artist,
+                 q.position AS pos,
+                 q.type AS qtype,
+                 gr.created_at AS created_at
+          FROM public.guest_requests gr
+          JOIN public.queue q ON q.id = gr.queue_item_id
+          JOIN public.media_items mi ON mi.id = gr.media_item_id
+          WHERE gr.player_id = p_player_id
+            AND gr.device_id = p_device_id
+            AND q.played_at IS NULL
+        )
+        SELECT
+          (SELECT count(*)::INTEGER FROM active),
+          (SELECT a.title    FROM active a ORDER BY a.pos ASC, a.created_at DESC LIMIT 1),
+          (SELECT a.artist   FROM active a ORDER BY a.pos ASC, a.created_at DESC LIMIT 1),
+          (SELECT a.pos      FROM active a ORDER BY a.pos ASC, a.created_at DESC LIMIT 1),
+          (SELECT a.qtype    FROM active a ORDER BY a.pos ASC, a.created_at DESC LIMIT 1);
       $body$;
     $fn$;
 

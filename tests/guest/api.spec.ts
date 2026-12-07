@@ -255,6 +255,65 @@ test('two simultaneous taps from one phone admit exactly one song', async ({ req
   expect(activeGuestRequests()).toBe(1);
 });
 
+test('the status payload reports the active count and the live cap', async ({ request }) => {
+  const token = await startSession(request);
+
+  const idle = await post(request, { action: 'status' }, token);
+  expect(idle.status).toBe(200);
+  expect(idle.body.active_count).toBe(0);
+  expect(idle.body.max_active).toBe(1);
+  expect(idle.body.active).toBeNull();
+
+  expect((await post(request, songPayload(), token)).body.ok).toBe(true);
+
+  const busy = await post(request, { action: 'status' }, token);
+  expect(busy.status).toBe(200);
+  expect(busy.body.active_count).toBe(1);
+  expect(busy.body.max_active).toBe(1);
+  expect(busy.body.active.title).toBe(SAMPLE.title);
+});
+
+test('raising the cap admits a second request from the same phone', async ({ request }) => {
+  const token = await startSession(request);
+  expect((await post(request, songPayload(), token)).body.ok).toBe(true);
+
+  sql(`UPDATE public.guest_settings SET max_active_requests_per_device = 2
+        WHERE player_id = '${PLAYER_ID}';`);
+
+  const second = await post(request, songPayload({ title: 'Second Song' }), token);
+  expect(second.status, JSON.stringify(second.body)).toBe(200);
+  expect(second.body.ok).toBe(true);
+  expect(activeGuestRequests()).toBe(2);
+
+  // The cap is read live, so the client learns the new value on its next poll
+  // without the guest re-scanning the QR code.
+  const status = await post(request, { action: 'status' }, token);
+  expect(status.body.max_active).toBe(2);
+  expect(status.body.active_count).toBe(2);
+
+  // ...and the raised cap is still a cap.
+  const third = await post(request, songPayload({ title: 'Third Song' }), token);
+  expect(third.status).toBe(409);
+  expect(third.body.error_code).toBe('request_already_active');
+  expect(activeGuestRequests()).toBe(2);
+});
+
+test('lowering the cap is enforced immediately', async ({ request }) => {
+  const token = await startSession(request);
+  sql(`UPDATE public.guest_settings SET max_active_requests_per_device = 2
+        WHERE player_id = '${PLAYER_ID}';`);
+  expect((await post(request, songPayload(), token)).body.ok).toBe(true);
+  expect((await post(request, songPayload({ title: 'Second Song' }), token)).body.ok).toBe(true);
+
+  sql(`UPDATE public.guest_settings SET max_active_requests_per_device = 1
+        WHERE player_id = '${PLAYER_ID}';`);
+
+  const third = await post(request, songPayload({ title: 'Third Song' }), token);
+  expect(third.status).toBe(409);
+  expect(third.body.error_code).toBe('request_already_active');
+  expect(activeGuestRequests()).toBe(2);
+});
+
 test('the rate limit stops the same phone requesting again inside the window', async ({ request }) => {
   // The allowance is per device per window, so one device is enough here.
   sql(`UPDATE public.guest_settings SET rate_limit_count = 1, rate_limit_window_seconds = 3600

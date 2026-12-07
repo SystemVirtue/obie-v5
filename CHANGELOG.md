@@ -13,7 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - ✨ `?mode=guest` route: a venue QR code grants a time-limited session (≤ 180
   min) so a guest can search the Cloudflare R2 library from their own phone and
-  add one song to the queue, with no credits and no freeplay
+  add a song to the queue, with no credits and no freeplay
+- ✨ Enforced, adjustable per-device request cap
+  (`max_active_requests_per_device`, default and fallback `1`), read live on
+  each status poll so an operator's change applies without a re-scan
 - ✨ Migration `20260524000000_guest_requests.sql`: `guest_settings`,
   `guest_sessions`, `guest_requests`, `guest_media_flags` plus 6 `guest_*`
   functions, all additive

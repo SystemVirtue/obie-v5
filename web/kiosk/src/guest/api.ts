@@ -220,12 +220,22 @@ export async function requestSong(
   };
 }
 
-export async function fetchGuestStatus(
-  token: string
-): Promise<{ active: GuestActiveRequest | null; queue: GuestQueueRow[] }> {
+export interface GuestStatus {
+  active: GuestActiveRequest | null;
+  activeCount: number;
+  maxActive: number;
+  queue: GuestQueueRow[];
+}
+
+export async function fetchGuestStatus(token: string): Promise<GuestStatus> {
   const payload = await call({ action: 'status' }, token);
+  const active = (payload.active as GuestActiveRequest | null) ?? null;
   return {
-    active: (payload.active as GuestActiveRequest | null) ?? null,
+    active,
+    // Fall back to the pre-active_count shape if the deployed function is older
+    // than this client, so a guest is never blocked while under the cap.
+    activeCount: Number(payload.active_count ?? (active ? 1 : 0)),
+    maxActive: Math.max(1, Number(payload.max_active ?? 1)),
     queue: Array.isArray(payload.queue) ? (payload.queue as GuestQueueRow[]) : [],
   };
 }
