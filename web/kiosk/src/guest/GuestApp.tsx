@@ -35,6 +35,8 @@ const STATUS_REFRESH_MS = 30_000;
 const SEARCH_DEBOUNCE_MS = 350;
 const MIN_QUERY_LENGTH = 3;
 const TOAST_MS = 5_000;
+/** Venue this guest build is branded for. */
+const VENUE_NAME = 'Outside Obie';
 
 type Phase = 'booting' | 'needs-venue' | 'ready' | 'expired' | 'unavailable';
 
@@ -338,7 +340,8 @@ export function GuestApp() {
   if (phase === 'booting') {
     return (
       <Shell>
-        <div className="flex flex-1 items-center justify-center">
+        <div className="flex flex-1 flex-col items-center justify-center gap-5">
+          <VenueMark />
           <div className="flex items-center gap-3 text-white/50">
             <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/25 border-t-amber-400" />
             <span className="text-[15px]">Starting your session…</span>
@@ -352,6 +355,7 @@ export function GuestApp() {
     return (
       <Shell>
         <div className="flex flex-1 flex-col items-center justify-center gap-4 px-8 text-center">
+          <VenueMark />
           <span className="flex h-16 w-16 items-center justify-center rounded-2xl bg-amber-400/15 text-amber-300">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" className="h-8 w-8">
               <rect x="3" y="3" width="7" height="7" rx="1.5" />
@@ -387,6 +391,7 @@ export function GuestApp() {
     return (
       <Shell>
         <div className="flex flex-1 flex-col items-center justify-center gap-3 px-8 text-center">
+          <VenueMark />
           <span className="text-4xl">🎵</span>
           <h1 className="text-[20px] font-bold text-white">Song requests are closed</h1>
           <p className="max-w-xs text-[15px] leading-relaxed text-white/55">
@@ -405,7 +410,8 @@ export function GuestApp() {
   return (
     <Shell>
       <header className="flex items-center justify-between px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
-        <div>
+        <div className="min-w-0">
+          <VenueMark />
           <h1 className="text-[17px] font-bold leading-tight text-white">Request a song</h1>
           <p className="text-[12px] leading-tight text-white/40">
             {minutesLeft > 0 ? `${minutesLeft} min left` : 'Session ending'}
@@ -494,11 +500,36 @@ export function GuestApp() {
   );
 }
 
+/** Venue wordmark. Decorative branding, so it never needs to be announced. */
+function VenueMark() {
+  return (
+    <p
+      aria-hidden="true"
+      className="text-[11px] font-semibold uppercase tracking-[0.22em] text-amber-300/80"
+    >
+      {VENUE_NAME}
+    </p>
+  );
+}
+
 /** Full-height, phone-first frame with its own scroll context. */
 function Shell({ children }: { children: ReactNode }) {
   return (
-    <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#0a0a0a] text-white">
-      {children}
+    <div className="relative flex h-[100dvh] w-full flex-col overflow-hidden bg-[#0a0a0a] text-white">
+      {/* Venue branding: the same neon Obie artwork the kiosk loops, held back
+          behind a scrim so the search UI keeps its contrast. Decorative only,
+          so it stays out of the accessibility tree and never eats a tap. */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-cover bg-center"
+        style={{ backgroundImage: "url('/assets/background/Obie_NEON2.png')" }}
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-gradient-to-b from-black/75 via-black/70 to-black/85"
+      />
+      {/* z-10 keeps the real UI above the absolutely positioned backdrop. */}
+      <div className="relative z-10 flex min-h-0 flex-1 flex-col">{children}</div>
     </div>
   );
 }
