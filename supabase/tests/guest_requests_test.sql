@@ -413,5 +413,39 @@ SELECT pg_temp.assert(
       AND requested_by = 'guest'),
   'guest_requests rows match guest queue rows');
 
+-- ------------------------------------------------- function privilege lockdown
+-- Supabase grants EXECUTE to anon/authenticated by default on every new
+-- function in public, so a bare "REVOKE ... FROM PUBLIC" leaves the function
+-- callable by anon. Only guest_queue_snapshot (public now-playing) may be
+-- anon-callable; everything else is service_role only.
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname LIKE 'guest\_%'
+      AND has_function_privilege('anon', p.oid, 'EXECUTE')) = 1,
+  'anon can execute exactly one guest function');
+
+SELECT pg_temp.assert(
+  has_function_privilege('anon', 'public.guest_queue_snapshot(uuid)', 'EXECUTE'),
+  'the anon-executable function is guest_queue_snapshot');
+
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname LIKE 'guest\_%'
+      AND has_function_privilege('authenticated', p.oid, 'EXECUTE')) = 0,
+  'authenticated can execute no guest function');
+
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'public' AND p.proname LIKE 'guest\_%'
+      AND has_function_privilege('service_role', p.oid, 'EXECUTE')) = 6,
+  'service_role can execute all six guest functions');
+
+SELECT pg_temp.assert(
+  (SELECT count(*) FROM information_schema.role_table_grants
+    WHERE table_schema = 'public' AND grantee IN ('anon', 'authenticated')
+      AND table_name IN ('guest_settings','guest_sessions',
+                         'guest_requests','guest_media_flags')) = 0,
+  'anon/authenticated hold no privileges on guest tables');
+
 \echo '=== ALL GUEST RPC TESTS PASSED ==='
 ROLLBACK;
