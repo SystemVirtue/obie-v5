@@ -1,16 +1,22 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 
 import {
+  cancelStagedRequest,
   fetchGuestStatus,
   guestErrorMessage,
   GuestError,
   requestSong,
+  resolveGuestMode,
   searchMedia,
+  setGuestDisplayName,
   startGuestSession,
   type GuestActiveRequest,
+  type GuestModeAvailability,
+  type GuestMyRequests,
   type GuestQueueRow,
+  type GuestSearchMode,
   type GuestSearchResult,
-  type GuestSourceAvailability,
+  type GuestStagedRequest,
 } from './api';
 import {
   clearSession,
@@ -24,6 +30,10 @@ import {
   type StoredSession,
 } from './storage';
 import { ActiveRequestBar } from './components/ActiveRequestBar';
+import { ConfirmRequestSheet } from './components/ConfirmRequestSheet';
+import { ModeRadio } from './components/ModeRadio';
+import { MyRequestsPanel } from './components/MyRequestsPanel';
+import { NamePrompt } from './components/NamePrompt';
 import { QueueStrip } from './components/QueueStrip';
 import { ResultRow } from './components/ResultRow';
 import { SearchInput } from './components/SearchInput';
@@ -52,22 +62,33 @@ export function GuestApp() {
   const [maxActive, setMaxActive] = useState(1);
 
   const [query, setQuery] = useState('');
-  // Guest intent. Both default to showing everything the venue offers; the
-  // effective flags below are what actually reaches the server.
-  const [includeKaraoke, setIncludeKaraoke] = useState(true);
-  const [includeYouTube, setIncludeYouTube] = useState(true);
-  const [sources, setSources] = useState<GuestSourceAvailability>({
+  // Which media the guest wants to see. 'all' is the widest, and the selector
+  // falls back to whatever the venue can actually deliver if it is narrowed.
+  const [mode, setMode] = useState<GuestSearchMode>('all');
+  const [modes, setModes] = useState<GuestModeAvailability>({
     karaoke: true,
-    youtube: false,
+    library: true,
+    all: true,
   });
   const [results, setResults] = useState<GuestSearchResult[]>([]);
   const [searching, setSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
 
   const [pendingId, setPendingId] = useState<string | null>(null);
+  // The song awaiting confirmation. EDIT THREE: nothing is posted until the
+  // guest confirms, so a mistap on a crowded phone costs nothing.
+  const [confirming, setConfirming] = useState<GuestSearchResult | null>(null);
   const [active, setActive] = useState<GuestActiveRequest | null>(null);
   const [activeCount, setActiveCount] = useState(0);
   const [queue, setQueue] = useState<GuestQueueRow[]>([]);
+  // EDIT FOUR: songs lined up behind the active one, and how many fit.
+  const [staged, setStaged] = useState<GuestStagedRequest[]>([]);
+  const [stagedLimit, setStagedLimit] = useState(5);
+  // EDIT FOUR: the name the venue calls this guest by, prompted on first visit.
+  const [displayName, setDisplayName] = useState<string | null>(null);
+  const [nameDismissed, setNameDismissed] = useState(false);
+  const [savingName, setSavingName] = useState(false);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const [msLeft, setMsLeft] = useState(0);
   const [keyboardInset, setKeyboardInset] = useState(0);
@@ -81,18 +102,26 @@ export function GuestApp() {
     setToast({ message, tone });
   }, []);
 
-  /** Adopt the server's view of which sources exist, without churning state. */
-  const applySources = useCallback((next: GuestSourceAvailability) => {
-    setSources((current) =>
-      current.karaoke === next.karaoke && current.youtube === next.youtube ? current : next
+  /** Adopt the server's view of which modes exist, without churning state. */
+  const applyModes = useCallback((next: GuestModeAvailability) => {
+    setModes((current) =>
+      current.karaoke === next.karaoke &&
+      current.library === next.library &&
+      current.all === next.all
+        ? current
+        : next
     );
+    // A venue can switch a source off mid-session, which retires a mode the
+    // guest may already have selected. Move them to the widest one left.
+    setMode((current) => resolveGuestMode(current, next));
   }, []);
 
-  // A guest can only narrow what the venue allows, never widen it. The server
-  // ANDs the same flags, so this is a mirror for the UI rather than the
-  // enforcement point — but it keeps the chips honest and the query consistent.
-  const effectiveKaraoke = includeKaraoke && sources.karaoke;
-  const effectiveYouTube = includeYouTube && sources.youtube;
+  /** Adopt one server snapshot of the guest's own state. */
+  const applyMine = useCallback((next: GuestMyRequests) => {
+    setStaged(next.staged);
+    if (next.stagedLimit !== null) setStagedLimit(next.stagedLimit);
+    if (next.displayName) setDisplayName(next.displayName);
+  }, []);
 
   /** End the visit: drop the session *and* the cached venue token. */
   const endVisit = useCallback(() => {
@@ -102,6 +131,8 @@ export function GuestApp() {
     setActive(null);
     setActiveCount(0);
     setQueue([]);
+    setStaged([]);
+    setDisplayName(null);
     setPhase('expired');
   }, []);
 
@@ -123,7 +154,9 @@ export function GuestApp() {
       saveSession(next.token, next.expiresAt);
       setSession(next);
       setMaxActive(info.maxActiveRequests);
-      applySources(info.sources);
+      applyModes(info.modes);
+      setDisplayName(info.displayName);
+      setStaged(info.staged);
       setPhase('ready');
       return true;
     } catch (error) {
@@ -146,7 +179,7 @@ export function GuestApp() {
       setPhase('needs-venue');
       return false;
     }
-  }, [applySources, showToast]);
+  }, [applyModes, showToast]);
 
   /* ------------------------------------------------------------- bootstrap */
 
@@ -174,11 +207,17 @@ export function GuestApp() {
         activeCount: nextCount,
         maxActive: nextMax,
         queue: nextQueue,
+        displayName: nextName,
+        staged: nextStaged,
+        stagedLimit: nextStagedLimit,
       } = await fetchGuestStatus(token);
       setActive(nextActive);
       setActiveCount(nextCount);
       setMaxActive(nextMax);
       setQueue(nextQueue);
+      setStaged(nextStaged);
+      if (nextStagedLimit !== null) setStagedLimit(nextStagedLimit);
+      if (nextName) setDisplayName(nextName);
     } catch (error) {
       if (!(error instanceof GuestError)) return;
       if (error.code !== 'session_expired') return;
@@ -254,17 +293,18 @@ export function GuestApp() {
     const handle = window.setTimeout(() => {
       void (async () => {
         try {
-          const { results: found, sources: nextSources } = await searchMedia(
+          const { results: found, modes: nextModes, mode: ranMode } = await searchMedia(
             session.token,
             trimmed,
-            { karaoke: effectiveKaraoke, youtube: effectiveYouTube }
+            { mode }
           );
           if (searchGeneration.current !== generation) return;
           setResults(found);
           setHasSearched(true);
           // The venue can change a switch mid-session, so adopt whatever the
-          // server reports and let the chips follow it.
-          applySources(nextSources);
+          // server reports and let the selector follow it.
+          applyModes(nextModes);
+          setMode(ranMode);
         } catch (error) {
           if (searchGeneration.current !== generation) return;
           setResults([]);
@@ -281,7 +321,7 @@ export function GuestApp() {
     }, SEARCH_DEBOUNCE_MS);
 
     return () => window.clearTimeout(handle);
-  }, [query, effectiveKaraoke, effectiveYouTube, phase, session, refreshStatus, showToast, applySources]);
+  }, [query, mode, phase, session, refreshStatus, showToast, applyModes]);
 
   /* -------------------------------------------------------- keyboard inset */
 
@@ -321,22 +361,32 @@ export function GuestApp() {
 
       setPendingId(result.id);
       try {
-        const { position } = await requestSong(session.token, result);
-        setActive({
-          title: result.title,
-          artist: result.artist,
-          position,
-          queue_type: null,
-        });
-        // Optimistic so the button disables immediately; refreshStatus below
-        // replaces this with the server's authoritative count.
-        setActiveCount((count) => count + 1);
-        showToast(
-          typeof position === 'number' && position >= 0
-            ? `Added — you're #${position + 1} in line`
-            : 'Added to the queue',
-          'info'
-        );
+        const outcome = await requestSong(session.token, result);
+        applyMine(outcome.myRequests);
+
+        if (outcome.staged) {
+          // EDIT FOUR: the guest's slot was taken, so the song was lined up
+          // behind it. Promotion is the server's job, so promising "after your
+          // current song" stays true even if this page is closed.
+          showToast('Lined up — it plays after your current song', 'info');
+        } else {
+          setActive({
+            title: result.title,
+            artist: result.artist,
+            position: outcome.position,
+            queue_type: null,
+          });
+          // Optimistic so the button disables immediately; refreshStatus below
+          // replaces this with the server's authoritative count.
+          setActiveCount((count) => count + 1);
+          showToast(
+            typeof outcome.position === 'number' && outcome.position >= 0
+              ? `Added — you're #${outcome.position + 1} in line`
+              : 'Added to the queue',
+            'info'
+          );
+        }
+
         // Re-read rather than guessing: the server owns queue state.
         void refreshStatus(session.token);
       } catch (error) {
@@ -359,9 +409,64 @@ export function GuestApp() {
         showToast(guestErrorMessage(error));
       } finally {
         setPendingId(null);
+        // Close the confirmation sheet on every outcome, success or failure, so
+        // the toast is never left hidden behind it.
+        setConfirming(null);
       }
     },
-    [pendingId, refreshStatus, session, showToast]
+    [applyMine, pendingId, refreshStatus, session, showToast]
+  );
+
+  /* ----------------------------------------------------------------- cancel */
+
+  /** EDIT FIVE. Cancels a song that is only lined up; the queued one stays. */
+  const handleCancelStaged = useCallback(
+    async (request: GuestStagedRequest) => {
+      if (!session || cancellingId) return;
+      setCancellingId(request.id);
+      try {
+        applyMine(await cancelStagedRequest(session.token, request.id));
+        showToast('Request cancelled', 'info');
+      } catch (error) {
+        if (error instanceof GuestError && error.code === 'session_expired') {
+          void refreshStatus(session.token);
+          return;
+        }
+        showToast(
+          error instanceof GuestError
+            ? guestErrorMessage(error)
+            : 'Could not cancel that request'
+        );
+        // The row is gone either way if the server disagrees, so resync.
+        void refreshStatus(session.token);
+      } finally {
+        setCancellingId(null);
+      }
+    },
+    [applyMine, cancellingId, refreshStatus, session, showToast]
+  );
+
+  /* ------------------------------------------------------------------- name */
+
+  const handleSaveName = useCallback(
+    async (name: string) => {
+      if (!session) return;
+      setSavingName(true);
+      try {
+        const saved = await setGuestDisplayName(session.token, name);
+        setDisplayName(saved ?? name);
+        showToast(`Nice to meet you, ${saved ?? name}`, 'info');
+      } catch (error) {
+        showToast(
+          error instanceof GuestError
+            ? guestErrorMessage(error)
+            : 'Could not save your name'
+        );
+      } finally {
+        setSavingName(false);
+      }
+    },
+    [session, showToast]
   );
 
   /* ----------------------------------------------------------------- views */
@@ -432,7 +537,10 @@ export function GuestApp() {
   }
 
   const atRequestLimit = activeCount >= maxActive;
-  const canAdd = !atRequestLimit && pendingId === null;
+  // EDIT FOUR: an occupied queue slot no longer blocks Add — the song is lined
+  // up instead. Only a full staging list does.
+  const stagedFull = atRequestLimit && staged.length >= stagedLimit;
+  const canAdd = !stagedFull && pendingId === null;
   const belowMin = query.trim().length > 0 && query.trim().length < MIN_QUERY_LENGTH;
   const minutesLeft = Math.max(0, Math.ceil(msLeft / 60_000));
 
@@ -446,31 +554,30 @@ export function GuestApp() {
             {minutesLeft > 0 ? `${minutesLeft} min left` : 'Session ending'}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {sources.karaoke && (
-            <SourceChip
-              label="Karaoke"
-              on={includeKaraoke}
-              onToggle={() => setIncludeKaraoke((value) => !value)}
-            />
-          )}
-          {sources.youtube && (
-            <SourceChip
-              label="YouTube"
-              on={includeYouTube}
-              onToggle={() => setIncludeYouTube((value) => !value)}
-            />
-          )}
-        </div>
       </header>
 
       <div className="px-4">
         <SearchInput ref={inputRef} value={query} onChange={setQuery} />
       </div>
 
+      <div className="px-4 pt-2.5">
+        <ModeRadio value={mode} modes={modes} onChange={setMode} />
+      </div>
+
       {queue.length > 0 && (
         <div className="px-4 pt-3">
           <QueueStrip queue={queue} />
+        </div>
+      )}
+
+      {staged.length > 0 && (
+        <div className="px-4 pt-3">
+          <MyRequestsPanel
+            active={active}
+            staged={staged}
+            cancellingId={cancellingId}
+            onCancel={handleCancelStaged}
+          />
         </div>
       )}
 
@@ -508,12 +615,26 @@ export function GuestApp() {
                 result={result}
                 disabled={!canAdd}
                 submitting={pendingId === result.id}
-                onAdd={handleAdd}
+                onAdd={setConfirming}
               />
             ))}
           </ul>
         )}
       </div>
+
+      <ConfirmRequestSheet
+        result={confirming}
+        submitting={pendingId !== null}
+        onConfirm={handleAdd}
+        onCancel={() => setConfirming(null)}
+      />
+
+      <NamePrompt
+        open={session !== null && displayName === null && !nameDismissed && !confirming}
+        submitting={savingName}
+        onSubmit={handleSaveName}
+        onSkip={() => setNameDismissed(true)}
+      />
 
       <div className="relative">
         {toast && (
@@ -526,7 +647,12 @@ export function GuestApp() {
           </div>
         )}
         {active ? (
-          <ActiveRequestBar active={active} count={activeCount} maxActive={maxActive} />
+          <ActiveRequestBar
+            active={active}
+            count={activeCount}
+            maxActive={maxActive}
+            stagedCount={staged.length}
+          />
         ) : (
           <div className="pb-[max(0.75rem,env(safe-area-inset-bottom))]" />
         )}
@@ -544,35 +670,6 @@ function VenueMark() {
     >
       {VENUE_NAME}
     </p>
-  );
-}
-
-/**
- * Source switch. Reads as ON when the source is included, so a guest can tell
- * at a glance whether karaoke or YouTube results are part of their search.
- * Only rendered for sources the venue has left enabled.
- */
-function SourceChip({
-  label,
-  on,
-  onToggle,
-}: {
-  label: string;
-  on: boolean;
-  onToggle: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-pressed={on}
-      aria-label={`${label} results: ${on ? 'on' : 'off'}`}
-      className={`h-9 rounded-full px-3 text-[12px] font-bold uppercase tracking-wide transition ${
-        on ? 'bg-amber-400 text-black' : 'bg-white/10 text-white/60'
-      }`}
-    >
-      {label}
-    </button>
   );
 }
 
