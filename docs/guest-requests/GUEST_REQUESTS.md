@@ -12,7 +12,7 @@ kiosk renders exactly the code it rendered before.
 ## How a guest uses it
 
 1. The venue prints a QR code (see [Venue setup](#venue-setup)) that encodes
-   `https://<kiosk-host>/?mode=guest&v=<venue-token>`.
+   `https://djamms-kiosk.onrender.com/?mode=guest&v=<venue-token>`.
 2. The guest scans it. The app exchanges the venue token for a short-lived
    session token (HMAC-signed, `GUEST_SESSION_SECRET`) and remembers a device id
    in `localStorage`.

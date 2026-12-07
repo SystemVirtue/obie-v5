@@ -71,7 +71,7 @@ server_error` with a `console.error`, not a boot crash.
 
 ```bash
 supabase secrets set GUEST_SESSION_SECRET="$(openssl rand -base64 48)"
-supabase secrets set GUEST_APP_ORIGIN="https://<kiosk-host>"
+supabase secrets set GUEST_APP_ORIGIN="https://djamms-kiosk.onrender.com"
 ```
 
 `GUEST_APP_ORIGIN` is **comma-separated** if the kiosk answers on more than one
@@ -123,7 +123,7 @@ next status poll, with no re-scan and no redeploy.
 
 ### 6. Verify before printing anything
 
-Open `https://<kiosk-host>/?mode=guest&v=<token>` on a real phone and request
+Open `https://djamms-kiosk.onrender.com/?mode=guest&v=<token>` on a real phone and request
 one song. Then confirm the physical kiosk at `/` is unchanged.
 
 ## Rollback
