@@ -371,3 +371,77 @@ export async function callPlaylistManager(action: string, params: any) {
       throw new Error(`Unknown playlist action: ${action}`);
   }
 }
+
+// =============================================================================
+// GUEST KIOSK MODE (venue QR song requests)
+// =============================================================================
+
+export interface GuestAdminSettings {
+  player_id: string;
+  guest_requests_enabled: boolean;
+  session_minutes: number;
+  rate_limit_count: number;
+  rate_limit_window_seconds: number;
+  max_active_requests_per_device: number;
+  request_lane: 'priority' | 'normal';
+  flood_limit_per_hour: number;
+  venue_token_rotated_at: string | null;
+  updated_at: string;
+}
+
+/** Which sources guest search draws from. Enforced server-side. */
+export interface GuestSearchSources {
+  karaoke_enabled: boolean;
+  youtube_enabled: boolean;
+}
+
+export type GuestSearchSourceKey = 'karaoke' | 'youtube';
+
+export interface GuestAdminResult {
+  /** null when no guest_settings row exists yet — absence means disabled. */
+  settings: GuestAdminSettings | null;
+  /** Whether a venue token is configured. The token itself never leaves the server. */
+  has_venue_token: boolean;
+  /**
+   * null when the source settings could not be read (typically the
+   * guest_search_settings migration has not been applied yet). Absence is not
+   * the same as "off": no row at all means both sources are available.
+   */
+  search_sources?: GuestSearchSources | null;
+  search_sources_error?: string | null;
+}
+
+/**
+ * Read or set guest kiosk mode.
+ *
+ * `guest_settings` is service_role-only — the row holds the venue token that
+ * gates public guest access, so RLS is enabled with no policies and
+ * anon/authenticated hold no privileges. The browser cannot reach the table
+ * directly; the `guest-admin` Edge Function is the single narrow privileged
+ * path, and it authorises on the signed-in admin owning the player.
+ */
+export async function callGuestAdmin(params: {
+  action: 'get_settings' | 'set_enabled' | 'set_search_source';
+  player_id: string;
+  enabled?: boolean;
+  source?: GuestSearchSourceKey;
+}): Promise<GuestAdminResult> {
+  const { data, error } = await supabase.functions.invoke('guest-admin', { body: params });
+
+  if (error) {
+    // A non-2xx carries the function's JSON error body on the response context;
+    // surface that rather than the generic "non-2xx status code" message.
+    const response = (error as { context?: Response }).context;
+    let message = error.message;
+    if (response && typeof response.clone === 'function') {
+      try {
+        const parsed = await response.clone().json();
+        if (typeof parsed?.error === 'string') message = parsed.error;
+      } catch { /* keep the generic message */ }
+    }
+    throw new Error(message);
+  }
+
+  if (data && typeof data.error === 'string') throw new Error(data.error);
+  return data as GuestAdminResult;
+}

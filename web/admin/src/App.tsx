@@ -48,6 +48,7 @@ import {
   subscribeToAuth,
   type AuthUser,
 } from '@shared/supabase-client';
+import { callGuestAdmin, type GuestAdminSettings, type GuestSearchSources, type GuestSearchSourceKey } from './lib/api';
 import {
   DndContext,
   closestCenter,
@@ -1638,6 +1639,19 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
   const [slideshowScanError, setSlideshowScanError] = useState<string | null>(null);
   const [slideshowScanResult, setSlideshowScanResult] = useState<{ count: number; images: number; videos: number } | null>(null);
   const [slideshowManualUrl, setSlideshowManualUrl] = useState('');
+  // Guest mode lives in guest_settings, a service_role-only table, so it is
+  // read and written through the guest-admin Edge Function rather than
+  // player_settings.
+  const [guestSettings, setGuestSettings] = useState<GuestAdminSettings | null>(null);
+  const [guestHasToken, setGuestHasToken] = useState<boolean | null>(null);
+  // Guest search sources live in guest_search_settings, reached through the
+  // same guest-admin function. null means "not loaded, or not readable yet".
+  const [guestSources, setGuestSources] = useState<GuestSearchSources | null>(null);
+  const [guestSourcesError, setGuestSourcesError] = useState<string | null>(null);
+  const [guestLoading, setGuestLoading] = useState(false);
+  const [guestSaving, setGuestSaving] = useState(false);
+  const [guestError, setGuestError] = useState<string | null>(null);
+  const guestEnabled = guestSettings?.guest_requests_enabled ?? false;
 
   useEffect(() => { setLocal(settings ? { ...settings } : null); }, [settings]);
   useEffect(() => {
@@ -1654,6 +1668,24 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
     const sub = subscribeToPlayerEndpoints(PLAYER_ID, setConnectedEndpoints);
     return () => sub.unsubscribe();
   }, []);
+  useEffect(() => {
+    if (view !== 'settings-kiosk') return;
+    let cancelled = false;
+    setGuestLoading(true);
+    setGuestError(null);
+    setGuestSourcesError(null);
+    callGuestAdmin({ action: 'get_settings', player_id: PLAYER_ID })
+      .then(res => {
+        if (cancelled) return;
+        setGuestSettings(res.settings);
+        setGuestHasToken(res.has_venue_token);
+        setGuestSources(res.search_sources ?? null);
+        setGuestSourcesError(res.search_sources_error ?? null);
+      })
+      .catch(e => { if (!cancelled) setGuestError(e instanceof Error ? e.message : 'Failed to load guest mode'); })
+      .finally(() => { if (!cancelled) setGuestLoading(false); });
+    return () => { cancelled = true; };
+  }, [view]);
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const set = (k: keyof PlayerSettings, v: any) => setLocal(p => p ? { ...p, [k]: v } : p);
@@ -1704,6 +1736,55 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await (supabase as any).from('player_settings').update({ [field]: newVal }).eq('player_id', PLAYER_ID);
     } catch (e) { console.error(e); set(field, !newVal); }
+  };
+
+  /**
+   * Guest mode applies immediately rather than through the Save button below:
+   * it is a live venue kill switch, and Save writes a different table. Turning
+   * it off stops new guest requests at once, including for guests who already
+   * hold a session, because guest_request_song re-checks the flag per request.
+   */
+  const handleToggleGuest = async (next: boolean) => {
+    const previous = guestSettings;
+    setGuestSettings(p => (p ? { ...p, guest_requests_enabled: next } : p));
+    setGuestSaving(true);
+    setGuestError(null);
+    try {
+      const res = await callGuestAdmin({ action: 'set_enabled', player_id: PLAYER_ID, enabled: next });
+      setGuestSettings(res.settings);
+      setGuestHasToken(res.has_venue_token);
+      if (res.search_sources) setGuestSources(res.search_sources);
+    } catch (e) {
+      setGuestSettings(previous);
+      setGuestError(e instanceof Error ? e.message : 'Failed to update guest mode');
+    } finally {
+      setGuestSaving(false);
+    }
+  };
+
+  /**
+   * Toggle one guest search source.
+   *
+   * Applies immediately like the enable flag above, because it is a live
+   * content control rather than a saved setting. The server ANDs it with
+   * whatever each guest asked for, so turning a source off removes it from
+   * every guest's next search — including guests who already hold a session.
+   */
+  const handleToggleGuestSource = async (source: GuestSearchSourceKey, next: boolean) => {
+    const previous = guestSources;
+    const column = source === 'karaoke' ? 'karaoke_enabled' : 'youtube_enabled';
+    setGuestSources(p => (p ? { ...p, [column]: next } : p));
+    setGuestSaving(true);
+    setGuestError(null);
+    try {
+      const res = await callGuestAdmin({ action: 'set_search_source', player_id: PLAYER_ID, source, enabled: next });
+      setGuestSources(res.search_sources ?? previous);
+    } catch (e) {
+      setGuestSources(previous);
+      setGuestError(e instanceof Error ? e.message : 'Failed to update search sources');
+    } finally {
+      setGuestSaving(false);
+    }
   };
 
   /**
@@ -2213,6 +2294,53 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
       <PanelHeader title="Kiosk Settings" subtitle="Request, credits and coin acceptor configuration" />
       <div style={{ flex: 1, overflowY: 'scroll', padding: 24 }}>
         <div style={{ maxWidth: 480 }}>{errBlock}
+          {/* Guest QR mode lives in guest_settings (service_role-only) and takes
+              effect immediately, unlike the player_settings rows below. */}
+          <div style={{ marginBottom: 20, padding: '4px 18px 16px', borderRadius: 14, background: 'rgba(255,255,255,0.025)', border: '1px solid var(--border)' }}>
+            <div style={{ fontFamily: 'var(--font-display)', fontSize: 15, fontWeight: 600, color: '#fff', paddingTop: 14 }}>Guest QR Mode</div>
+            <SettingsRow label="Allow QR-Code Scan / Requests" desc="Guests who scan the venue QR code can request songs without credits">
+              <Toggle checked={guestEnabled} disabled={guestLoading || guestSaving} onChange={handleToggleGuest} />
+            </SettingsRow>
+            {/* Search sources are server-enforced: guest-request ANDs these with
+                each guest's own choice, so a guest cannot re-enable one from
+                the browser. Shown only once they have loaded. */}
+            {guestSources && !guestSourcesError && (
+              <>
+                <SettingsRow label="Show Karaoke / Lyrics Media" desc="Include karaoke and lyric tracks in guest search results">
+                  <Toggle
+                    checked={guestSources.karaoke_enabled}
+                    disabled={!guestEnabled || guestSaving}
+                    onChange={next => handleToggleGuestSource('karaoke', next)}
+                  />
+                </SettingsRow>
+                <SettingsRow label="Show YouTube Results" desc="Also search YouTube, listed after this venue's own catalogue">
+                  <Toggle
+                    checked={guestSources.youtube_enabled}
+                    disabled={!guestEnabled || guestSaving}
+                    onChange={next => handleToggleGuestSource('youtube', next)}
+                  />
+                </SettingsRow>
+              </>
+            )}
+            <div style={{ marginTop: 4, fontFamily: 'var(--font-mono)', fontSize: 10, lineHeight: 1.8, color: 'rgba(255,255,255,0.35)' }}>
+              {guestLoading ? 'Loading…' : <>
+                <div>Applies immediately — no Save needed. Turning this off blocks new requests from every guest device, including guests who are already connected.</div>
+                {guestSettings
+                  ? <div>{guestSettings.session_minutes} min sessions · {guestSettings.max_active_requests_per_device} waiting request{guestSettings.max_active_requests_per_device === 1 ? '' : 's'} per device · {guestSettings.request_lane} lane</div>
+                  : <div>Not configured yet — enabling creates the guest settings row.</div>}
+                {guestEnabled && guestHasToken === false && (
+                  <div style={{ color: '#fbbf24' }}>No venue token is configured, so the QR code will still report requests as closed.</div>
+                )}
+                {guestSources && (
+                  <div>Search sources apply to guest devices immediately. A source switched off here disappears from the guest page and from its results.</div>
+                )}
+                {guestSourcesError && (
+                  <div style={{ color: '#f87171' }}>Search sources unavailable: {guestSourcesError}</div>
+                )}
+              </>}
+              {guestError && <div style={{ color: '#f87171', marginTop: 6 }}>{guestError}</div>}
+            </div>
+          </div>
           <SettingsRow label="Free Play" desc="Allow requests without credits"><Toggle checked={!!local.freeplay} onChange={() => handleToggle('freeplay')} /></SettingsRow>
           <SettingsRow label="Search Enabled" desc="Allow kiosk users to search songs"><Toggle checked={!!local.search_enabled} onChange={() => handleToggle('search_enabled')} /></SettingsRow>
           {'kiosk_show_virtual_coin_button' in local && (

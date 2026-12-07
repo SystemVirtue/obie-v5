@@ -42,6 +42,13 @@ export function ResultRow({ result, disabled, submitting, onAdd }: ResultRowProp
           {result.artist || 'Unknown artist'}
         </p>
         <div className="mt-1 flex items-center gap-2 text-[11px] uppercase tracking-wide text-white/35">
+          {/* Only YouTube rows are badged: the venue's own catalogue is the
+              baseline, so marking it on every row would be noise. */}
+          {result.source === 'youtube' && (
+            <span className="rounded bg-white/10 px-1.5 py-0.5 font-semibold text-white/70">
+              YouTube
+            </span>
+          )}
           {result.is_karaoke && (
             <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-semibold text-amber-300">
               Karaoke

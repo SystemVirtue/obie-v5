@@ -31,7 +31,7 @@
     "test:report": "playwright show-report",
     "lint:migration": "node scripts/check-additive-migration.mjs supabase/migrations/20260524000000_guest_requests.sql",
     "lint:migration:self-test": "node scripts/check-additive-migration.mjs --self-test",
-    "test:guest": "node scripts/test-guest-rpcs.mjs && deno test --allow-all supabase/functions/guest-request/",
+    "test:guest": "node scripts/test-guest-rpcs.mjs && deno test --allow-all supabase/functions/guest-request/ supabase/functions/_shared/",
     "test:guest-token": "deno test --allow-all supabase/functions/guest-request/token.test.ts",
     "test:guest-api": "playwright test -c playwright.guest.config.ts --project=guest-api",
     "test:guest-ui": "playwright test -c playwright.guest.config.ts --project=guest-ui-pixel7 --project=guest-ui-narrow"
