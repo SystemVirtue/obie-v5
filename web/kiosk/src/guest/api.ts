@@ -233,7 +233,15 @@ export async function startGuestSession(
     sessionMinutes: Number(settings.session_minutes ?? 180),
     maxActiveRequests: Number(settings.max_active_requests_per_device ?? 1),
     requestLane: String(settings.request_lane ?? 'priority'),
-    sources: normaliseSources(settings, { karaoke: true, youtube: false }),
+    // The session nests the source switches under `search_*`; the search
+    // response reports them unsuffixed. Rename so both paths agree.
+    sources: normaliseSources(
+      {
+        karaoke_enabled: settings.search_karaoke_enabled,
+        youtube_enabled: settings.search_youtube_enabled,
+      },
+      { karaoke: true, youtube: false }
+    ),
   };
 }
 
