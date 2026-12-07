@@ -13,7 +13,7 @@ production-safety claim: **the only pre-existing file whose behaviour changes is
 |---|---|
 | `supabase/migrations/20260524000000_guest_requests.sql` | 4 tables (`guest_settings`, `guest_sessions`, `guest_requests`, `guest_media_flags`), 6 functions (`guest_is_karaoke`, `guest_search_media`, `guest_queue_snapshot`, `guest_request_song`, `guest_active_request`, `guest_purge_old_rows`), RLS, grants. Additive only. |
 | `supabase/rollbacks/20260524000000_guest_requests_down.sql` | Exact inverse. Verified by running up → down → up and comparing bytes. |
-| `supabase/tests/guest_requests_test.sql` | 39 assertions over the RPCs. |
+| `supabase/tests/guest_requests_test.sql` | 55 assertions over the RPCs, including the function-privilege lockdown. |
 
 None of these `ALTER` an existing table, view, function or policy. That is
 enforced mechanically by `scripts/check-additive-migration.mjs`.

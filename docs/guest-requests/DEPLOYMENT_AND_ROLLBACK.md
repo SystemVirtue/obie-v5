@@ -11,54 +11,120 @@ cat supabase/.temp/project-ref
 ```
 
 If it prints a real project ref, you are one careless command away from
-production. Do not run `supabase db push`, `supabase db reset`, `supabase db diff`,
-`supabase migration up`, or `supabase functions deploy` until you have
-deliberately linked the project you actually mean to change.
+production. Never run an implied-target command — `supabase db push`,
+`supabase db reset`, `supabase db diff`, `supabase migration up` or a bare
+`supabase functions deploy` — without passing the project you actually mean to
+change explicitly.
 
-Everything below was validated against the **local** stack only.
+Everything below was validated against the **local** stack only. The production
+steps have not been executed.
 
 ## Deploying
 
-1. **Apply the migration.** It is additive, so it can go in ahead of the code
-   with no effect: the tables and functions exist but nothing calls them and
-   `guest_settings` starts empty, which means *disabled*.
+Order matters: the function calls the RPCs, so the SQL has to land first. The
+feature stays **off** until step 5 creates the settings row, so steps 1–4 are
+inert on their own.
 
-   ```bash
-   supabase link --project-ref <staging-ref>
-   supabase db push            # or: psql -f supabase/migrations/20260524000000_guest_requests.sql
-   ```
+### 1. Apply the migration via the Dashboard SQL Editor
 
-2. **Set the session secret.** The function refuses to sign anything with a
-   secret shorter than 32 characters (`MIN_SECRET_LENGTH`).
+`db push` is **not** usable against this project from every machine, for two
+independent reasons:
 
-   ```bash
-   supabase secrets set GUEST_SESSION_SECRET="$(openssl rand -base64 48)"
-   ```
+- The pinned CLI (v1.226.4) cannot parse this repo's `config.toml`
+  (`Unknown config field: [db.migrations] … Invalid db.major_version: 17`).
+  `migration list --linked` still works because it goes through the Management
+  API and never opens a config-driven database connection.
+- Even with a minimal `config.toml`, `db push` needs a direct Postgres
+  connection. `db.<ref>.supabase.co` publishes **only an AAAA record**, and port
+  5432 is unreachable from IPv4-only networks. The session pooler avoids this;
+  the direct host does not.
 
-3. **Deploy the function.**
+So paste the migration into **Dashboard → SQL Editor** and run it. It is
+paste-safe and idempotent:
 
-   ```bash
-   supabase functions deploy guest-request
-   ```
+- **zero** top-level `BEGIN`/`COMMIT` — the `BEGIN`s are PL/pgSQL function
+  bodies, each `CREATE FUNCTION` wrapped in a `DO $outer$ … IF
+  to_regprocedure(…) IS NULL` guard, so a re-run skips what already exists;
+- the only `ALTER`s target the four new tables;
+- no `guest_settings` seed row is inserted, so the feature is disabled by
+  default.
 
-   If there is no `[functions.guest-request]` entry in `config.toml` the gateway
-   will answer `404 Function not found`, which the kiosk surfaces as
-   *"Song requests are not available at this venue"* — a deploy mistake looks
-   like a closed venue, not a crash.
+> Because of those `to_regprocedure` guards, re-applying **never updates an
+> existing function**. To change a function body you must run the rollback
+> first, then re-apply.
 
-4. **Create the venue settings row and token**, then print the QR:
+Then record it in the migration history so a later `migration list --linked`
+does not report drift:
 
-   ```bash
-   node scripts/guest-qr.mjs --confirm-production rotate
-   node scripts/guest-qr.mjs --confirm-production show
-   ```
+```sql
+insert into supabase_migrations.schema_migrations (version, name, statements)
+values ('20260524000000', 'guest_requests',
+        array['-- applied via SQL Editor; see docs/guest-requests/DEPLOYMENT_AND_ROLLBACK.md'])
+on conflict (version) do nothing;
+```
 
-5. **Verify** with the guest route on a phone before printing anything:
-   `https://<kiosk-host>/?mode=guest&v=<token>`.
+### 2. Set the session secret
 
-6. **The kiosk itself needs no redeploy of its own semantics** — the new build
-   only adds the `?mode=guest` branch. Rebuild and redeploy as usual
-   (`npm run build:kiosk`).
+The function refuses to sign anything with a secret shorter than 32 characters
+(`MIN_SECRET_LENGTH`). A missing or short secret is a per-request `500
+server_error` with a `console.error`, not a boot crash.
+
+```bash
+supabase secrets set GUEST_SESSION_SECRET="$(openssl rand -base64 48)"
+supabase secrets set GUEST_APP_ORIGIN="https://<kiosk-host>"
+```
+
+`GUEST_APP_ORIGIN` is **comma-separated** if the kiosk answers on more than one
+origin.
+
+### 3. Deploy the function
+
+```bash
+supabase functions deploy guest-request \
+  --no-verify-jwt \
+  --project-ref syccqoextpxifmumvxqw
+```
+
+`--no-verify-jwt` is required: the function authenticates with its own HMAC
+bearer token, not a Supabase JWT, so the gateway's JWT check would reject every
+guest call. **Never** run the bare `npm run supabase:deploy` script — with no
+function name it redeploys *everything*, including the untouched
+`kiosk-handler`.
+
+If there is no `[functions.guest-request]` entry in `config.toml` the gateway
+answers `404 Function not found`, which the kiosk surfaces as *"Song requests
+are not available at this venue"* — a deploy mistake looks like a closed venue,
+not a crash.
+
+Note the function imports `./token.ts` relatively, so a single-file paste into
+the Dashboard breaks it. Deploy the directory.
+
+### 4. Deploy the kiosk frontend
+
+The build only adds the `?mode=guest` branch: `App` renders `<KioskApp />`
+unchanged unless the query parameter is present. `/admin` and `/player` are
+separate apps and are not touched. Rebuild and deploy as usual:
+
+```bash
+npm run build:kiosk
+```
+
+### 5. Create the venue settings row and token, then print the QR
+
+```bash
+node scripts/guest-qr.mjs --confirm-production enable --max-active 1
+node scripts/guest-qr.mjs --confirm-production rotate
+node scripts/guest-qr.mjs --confirm-production show
+```
+
+`--max-active` is the per-device cap (validated `>= 1`); leave it at 1 for the
+default single-request behaviour. Raising it later takes effect on each guest's
+next status poll, with no re-scan and no redeploy.
+
+### 6. Verify before printing anything
+
+Open `https://<kiosk-host>/?mode=guest&v=<token>` on a real phone and request
+one song. Then confirm the physical kiosk at `/` is unchanged.
 
 ## Rollback
 
@@ -127,8 +193,13 @@ gateway keeps answering `404 Function not found`. Run the function directly:
 ```bash
 cd supabase/functions
 GUEST_SESSION_SECRET='local-dev-secret-at-least-32-characters' \
-  deno run --allow-all --env ../../.env guest-request/index.ts
+  deno run --allow-all --env-file=../../.env guest-request/index.ts
 ```
+
+The flag is `--env-file=<path>`, not `--env <path>`: `--env` takes no path, so a
+path after it is read as the *module to run* and Deno fails with
+`Expected ';', '}' or <eof> at file:///…/.env`. From the repository root the
+equivalent is `--env-file=.env supabase/functions/guest-request/index.ts`.
 
 It listens on port **8000** and answers any path, so point the suites at it:
 

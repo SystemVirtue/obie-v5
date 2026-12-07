@@ -30,6 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 This is additive: with `?mode=guest` absent the kiosk, admin and player behave
 exactly as before. See `docs/guest-requests/`.
 
+### Security
+
+- 🔒 Guest RPCs were reachable by `anon` and `authenticated`. Supabase grants
+  `EXECUTE` by default on every new function in `public`, so the migration's
+  `REVOKE ... FROM PUBLIC` did **not** remove those grants — leaving
+  `guest_request_song`, `guest_search_media`, `guest_active_request`,
+  `guest_is_karaoke` and `guest_purge_old_rows` callable with the anon key. The
+  six `REVOKE` statements now name `anon, authenticated` explicitly, matching
+  the table grants; `guest_queue_snapshot` stays the only anon-callable
+  function. Covered by 5 new assertions in the RPC harness, and corrected in
+  place on the hosted project.
+
 ## [2.0.0] - 2025-11-06
 
 ### 🎉 Major Rewrite - Server-First Architecture

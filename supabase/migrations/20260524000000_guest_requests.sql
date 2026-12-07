@@ -153,7 +153,7 @@ BEGIN
       $body$;
     $fn$;
 
-    REVOKE ALL ON FUNCTION public.guest_is_karaoke(text, text, text) FROM PUBLIC;
+    REVOKE ALL ON FUNCTION public.guest_is_karaoke(text, text, text) FROM PUBLIC, anon, authenticated;
     GRANT EXECUTE ON FUNCTION public.guest_is_karaoke(text, text, text) TO service_role;
   END IF;
 END
@@ -257,7 +257,7 @@ BEGIN
       $body$;
     $fn$;
 
-    REVOKE ALL ON FUNCTION public.guest_search_media(text, boolean, integer, integer) FROM PUBLIC;
+    REVOKE ALL ON FUNCTION public.guest_search_media(text, boolean, integer, integer) FROM PUBLIC, anon, authenticated;
     GRANT EXECUTE ON FUNCTION public.guest_search_media(text, boolean, integer, integer) TO service_role;
   END IF;
 END
@@ -323,7 +323,7 @@ BEGIN
       $body$;
     $fn$;
 
-    REVOKE ALL ON FUNCTION public.guest_queue_snapshot(uuid) FROM PUBLIC;
+    REVOKE ALL ON FUNCTION public.guest_queue_snapshot(uuid) FROM PUBLIC, anon, authenticated;
     GRANT EXECUTE ON FUNCTION public.guest_queue_snapshot(uuid) TO anon, service_role;
   END IF;
 END
@@ -577,7 +577,7 @@ BEGIN
       $body$;
     $fn$;
 
-    REVOKE ALL ON FUNCTION public.guest_request_song(uuid, uuid, uuid, text, text, text, text, integer, text, text, jsonb) FROM PUBLIC;
+    REVOKE ALL ON FUNCTION public.guest_request_song(uuid, uuid, uuid, text, text, text, text, integer, text, text, jsonb) FROM PUBLIC, anon, authenticated;
     GRANT EXECUTE ON FUNCTION public.guest_request_song(uuid, uuid, uuid, text, text, text, text, integer, text, text, jsonb) TO service_role;
   END IF;
 END
@@ -630,7 +630,7 @@ BEGIN
       $body$;
     $fn$;
 
-    REVOKE ALL ON FUNCTION public.guest_active_request(uuid, uuid) FROM PUBLIC;
+    REVOKE ALL ON FUNCTION public.guest_active_request(uuid, uuid) FROM PUBLIC, anon, authenticated;
     GRANT EXECUTE ON FUNCTION public.guest_active_request(uuid, uuid) TO service_role;
   END IF;
 END
@@ -684,7 +684,7 @@ BEGIN
       $body$;
     $fn$;
 
-    REVOKE ALL ON FUNCTION public.guest_purge_old_rows(integer) FROM PUBLIC;
+    REVOKE ALL ON FUNCTION public.guest_purge_old_rows(integer) FROM PUBLIC, anon, authenticated;
     GRANT EXECUTE ON FUNCTION public.guest_purge_old_rows(integer) TO service_role;
   END IF;
 END
