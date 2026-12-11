@@ -1,5 +1,10 @@
 # Cloudflare R2 Video Source Integration Plan
 
+> Historical integration plan: its public-URL and anonymous-read assumptions
+> describe the original R2 feature and are superseded by
+> [`cloudflare/djamms-r2-gateway/README.md`](cloudflare/djamms-r2-gateway/README.md)
+> for the private-access configuration.
+
 ## Overview
 
 Add Cloudflare R2 as a second video source alongside YouTube. Videos stored in an R2 bucket can be played in the existing iFrame Player, browsed/added from the Kiosk Search, and managed via Supabase database tables that mirror the R2 bucket contents.
