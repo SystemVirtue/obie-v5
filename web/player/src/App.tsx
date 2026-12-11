@@ -2908,9 +2908,15 @@ function App() {
       {/* Loading State */}
       {(status?.state === 'loading' && !playerReady) && (
         <div className="absolute inset-0 flex items-center justify-center bg-black bg-opacity-90">
-          <div className="text-center">
-            <div className="inline-block w-16 h-16 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mb-4"></div>
-            <div className="text-2xl text-white">Loading...</div>
+          <div className="text-center" role="status" aria-label="Loading media">
+            <div aria-hidden="true" className="inline-block w-16 h-16 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mb-4"></div>
+            <img
+              src="/Obie_neon_loading.png"
+              alt=""
+              aria-hidden="true"
+              className="mx-auto h-auto object-contain"
+              style={{ width: '10vw' }}
+            />
           </div>
         </div>
       )}
