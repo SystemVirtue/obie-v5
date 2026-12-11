@@ -224,7 +224,12 @@ function KioskApp() {
 
         const [ytSettled, r2Settled] = await Promise.allSettled([
           callKioskHandler({ action: 'search', query: ytQuery }) as Promise<{ videos?: any[] }>,
-          callKioskHandler({ action: 'search_r2', query }) as Promise<{ videos?: any[] }>,
+          callKioskHandler({
+            action: 'search_r2',
+            query,
+            session_id: session?.session_id,
+            player_id: PLAYER_ID,
+          }) as Promise<{ videos?: any[] }>,
         ]);
 
         const ytVideos = ytSettled.status === 'fulfilled' ? (ytSettled.value?.videos || []) : [];

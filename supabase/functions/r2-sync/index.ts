@@ -4,8 +4,11 @@
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { corsHeaders } from '../_shared/cors.ts';
+import { getAuthenticatedUserId, userOwnsPlayer } from '../_shared/authorization.ts';
+import { createSignedR2Url, getR2ObjectKeyFromUrl, R2_URL_TTL } from '../_shared/r2-signing.ts';
 
 const DB_BATCH_SIZE = 500;
+const DEFAULT_PLAYER_ID = '00000000-0000-0000-0000-000000000001';
 
 // S3-compatible request signing for Cloudflare R2
 async function signS3Request(
@@ -300,6 +303,21 @@ Deno.serve(async (req) => {
     const { action } = body;
 
     if (action === 'sync') {
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        return new Response(JSON.stringify({ error: 'Authentication required' }), {
+          status: 401,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      const playerId = typeof body.player_id === 'string' ? body.player_id : DEFAULT_PLAYER_ID;
+      if (!await userOwnsPlayer(supabase, userId, playerId)) {
+        return new Response(JSON.stringify({ error: 'Not authorized for this player' }), {
+          status: 403,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
       const accessKeyId = Deno.env.get('CLOUDFLARE_R2_ACCESS_KEY_ID');
       const secretAccessKey = Deno.env.get('CLOUDFLARE_R2_SECRET_ACCESS_KEY');
       const endpoint = Deno.env.get('CLOUDFLARE_R2_ENDPOINT') || 'https://7eb14b8d9e89951be03360c3fde3cb42.r2.cloudflarestorage.com';
@@ -478,6 +496,21 @@ Deno.serve(async (req) => {
     }
 
     if (action === 'list') {
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        return new Response(JSON.stringify({ error: 'Authentication required' }), {
+          status: 401,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      const playerId = typeof body.player_id === 'string' ? body.player_id : DEFAULT_PLAYER_ID;
+      if (!await userOwnsPlayer(supabase, userId, playerId)) {
+        return new Response(JSON.stringify({ error: 'Not authorized for this player' }), {
+          status: 403,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
       // List cached R2 files from the database
       const bucketName = body.bucket_name || Deno.env.get('CLOUDFLARE_R2_BUCKET_NAME') || 'djamms-v1';
       const { data, error } = await supabase
@@ -494,6 +527,129 @@ Deno.serve(async (req) => {
       }
 
       return new Response(JSON.stringify({ files: data }), {
+        status: 200,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (action === 'sign_thumbnails') {
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        return new Response(JSON.stringify({ error: 'Authentication required' }), {
+          status: 401,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      const playerId = typeof body.player_id === 'string' ? body.player_id : '';
+      if (!playerId || !await userOwnsPlayer(supabase, userId, playerId)) {
+        return new Response(JSON.stringify({ error: 'Not authorized for this player' }), {
+          status: 403,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const fileIds = body.file_ids;
+      if (
+        !Array.isArray(fileIds) ||
+        fileIds.length > DB_BATCH_SIZE ||
+        fileIds.some((id: unknown) => typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id))
+      ) {
+        return new Response(JSON.stringify({ error: 'file_ids must contain up to 500 UUIDs' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const bucketName = Deno.env.get('CLOUDFLARE_R2_BUCKET_NAME') || 'djamms-v1';
+      const { data: files, error } = await supabase
+        .from('r2_files')
+        .select('id, thumbnail')
+        .eq('bucket_name', bucketName)
+        .in('id', fileIds);
+      if (error) throw error;
+      if ((files ?? []).length !== fileIds.length) {
+        return new Response(JSON.stringify({ error: 'One or more R2 files were not found' }), {
+          status: 404,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const mediaBaseUrl = Deno.env.get('CLOUDFLARE_R2_PUBLIC_URL')?.trim() ?? '';
+      const signingKey = Deno.env.get('R2_URL_SIGNING_PRIVATE_KEY')?.trim() ?? '';
+      const thumbnails: Record<string, string | null> = {};
+      for (const file of files ?? []) {
+        const key = file.thumbnail
+          ? getR2ObjectKeyFromUrl(file.thumbnail, mediaBaseUrl)
+          : null;
+        thumbnails[file.id] = key
+          ? await createSignedR2Url(key, mediaBaseUrl, signingKey, R2_URL_TTL.media)
+          : null;
+      }
+
+      return new Response(JSON.stringify({ thumbnails }), {
+        status: 200,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (action === 'sign_media_thumbnails') {
+      const userId = await getAuthenticatedUserId(req);
+      if (!userId) {
+        return new Response(JSON.stringify({ error: 'Authentication required' }), {
+          status: 401,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      const playerId = typeof body.player_id === 'string' ? body.player_id : '';
+      if (!playerId || !await userOwnsPlayer(supabase, userId, playerId)) {
+        return new Response(JSON.stringify({ error: 'Not authorized for this player' }), {
+          status: 403,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const mediaItemIds = body.media_item_ids;
+      if (
+        !Array.isArray(mediaItemIds) ||
+        mediaItemIds.length > DB_BATCH_SIZE ||
+        mediaItemIds.some((id: unknown) => typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id))
+      ) {
+        return new Response(JSON.stringify({ error: 'media_item_ids must contain up to 500 UUIDs' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (!mediaItemIds.length) {
+        return new Response(JSON.stringify({ thumbnails: {} }), {
+          status: 200,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      const { data: mediaItems, error } = await supabase
+        .from('media_items')
+        .select('id, thumbnail')
+        .in('id', mediaItemIds);
+      if (error) throw error;
+
+      const mediaBaseUrl = Deno.env.get('CLOUDFLARE_R2_PUBLIC_URL')?.trim() ?? '';
+      const signingKey = Deno.env.get('R2_URL_SIGNING_PRIVATE_KEY')?.trim() ?? '';
+      const thumbnails: Record<string, string> = {};
+      for (const media of mediaItems ?? []) {
+        const key = media.thumbnail
+          ? getR2ObjectKeyFromUrl(media.thumbnail, mediaBaseUrl)
+          : null;
+        if (key) {
+          thumbnails[media.id] = await createSignedR2Url(
+            key,
+            mediaBaseUrl,
+            signingKey,
+            R2_URL_TTL.media,
+          );
+        }
+      }
+
+      return new Response(JSON.stringify({ thumbnails }), {
         status: 200,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });

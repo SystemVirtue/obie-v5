@@ -3,6 +3,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { getAuthenticatedUserId, userOwnsPlayer } from '../_shared/authorization.ts';
 import { corsHeaders } from '../_shared/cors.ts';
+import { createSignedR2Url, R2_URL_TTL } from '../_shared/r2-signing.ts';
 
 const nonMasterStatusLogThrottle = new Map<string, number>();
 
@@ -159,6 +160,7 @@ Deno.serve(async (req)=>{
       progress,
       action = 'update',
       expected_media_id,
+      media_item_id,
       session_id,
       endpoint_id,
       target_endpoint_id,
@@ -199,6 +201,68 @@ Deno.serve(async (req)=>{
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
+    }
+
+    if (action === 'r2_playback_url') {
+      if (!endpoint_id || !session_id || !media_item_id) {
+        return new Response(JSON.stringify({ error: 'Player endpoint, session, and media item are required' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (!await isMasterEndpoint(supabase, player_id, endpoint_id, session_id)) {
+        return new Response(JSON.stringify({ error: 'Only the active player endpoint may request playback URLs' }), {
+          status: 403,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const { data: status, error: statusError } = await supabase
+        .from('player_status')
+        .select('current_media_id, source, local_url')
+        .eq('player_id', player_id)
+        .maybeSingle();
+      if (statusError) throw statusError;
+      if (
+        !status ||
+        status.current_media_id !== media_item_id ||
+        status.source !== 'cloudflare' ||
+        !status.local_url
+      ) {
+        return new Response(JSON.stringify({ error: 'Requested media is not the current Cloudflare item' }), {
+          status: 409,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const { data: file, error: fileError } = await supabase
+        .from('r2_files')
+        .select('object_key')
+        .eq('bucket_name', Deno.env.get('CLOUDFLARE_R2_BUCKET_NAME') || 'djamms-v1')
+        .eq('public_url', status.local_url)
+        .maybeSingle();
+      if (fileError) throw fileError;
+      if (!file) {
+        return new Response(JSON.stringify({ error: 'Current media is not in the R2 catalogue' }), {
+          status: 404,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const signedUrl = await createSignedR2Url(
+        file.object_key,
+        Deno.env.get('CLOUDFLARE_R2_PUBLIC_URL') ?? '',
+        Deno.env.get('R2_URL_SIGNING_PRIVATE_KEY') ?? '',
+        R2_URL_TTL.media,
+      );
+      return new Response(JSON.stringify({
+        url: signedUrl,
+        media_item_id,
+      }), {
+        status: 200,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
 
     // Handle heartbeat

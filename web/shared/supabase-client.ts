@@ -757,8 +757,9 @@ export async function callPlayerControl(params: {
   player_id: string;
   state?: 'idle' | 'playing' | 'paused' | 'error' | 'loading';
   progress?: number;
-  action?: 'heartbeat' | 'update' | 'ended' | 'skip' | 'register_session' | 'reset_priority' | 'client_log' | 'disconnect' | 'identify_endpoint' | 'set_master_endpoint' | 'playback_failed';
+  action?: 'heartbeat' | 'update' | 'ended' | 'skip' | 'register_session' | 'reset_priority' | 'client_log' | 'disconnect' | 'identify_endpoint' | 'set_master_endpoint' | 'playback_failed' | 'r2_playback_url';
   expected_media_id?: string;
+  media_item_id?: string;
   session_id?: string;
   endpoint_id?: string;
   target_endpoint_id?: string;
