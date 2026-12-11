@@ -23,6 +23,25 @@ import SlideshowOverlay from './SlideshowOverlay';
 
 const PLAYER_ID = '00000000-0000-0000-0000-000000000001';
 const YOUTUBE_EMBED_HOST = 'https://www.youtube-nocookie.com';
+const R2_MEDIA_ORIGIN = 'https://cloudflare.djamms.app';
+
+function isCloudflareMediaUrl(value: string | null | undefined): boolean {
+  if (!value) return false;
+  try {
+    return new URL(value).origin === R2_MEDIA_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
+function redactMediaUrl(value: string): string {
+  try {
+    const url = new URL(value);
+    return `${url.origin}${url.pathname}`;
+  } catch {
+    return '[invalid media URL]';
+  }
+}
 
 // ── YTM Desktop Companion ────────────────────────────────────────────────────
 const YTM_BASE = 'http://localhost:9863';
@@ -107,6 +126,53 @@ function App() {
   const currentYouTubeIdRef = useRef<string | null>(null);
   const localVideoLastReportRef = useRef<number>(0); // Throttle local video progress reports
   const localPlaybackUrlRef = useRef<string | null>(null); // Mirror of localPlaybackUrl for use inside callbacks
+  const signedPlaybackUrlCacheRef = useRef(new Map<string, { url: string; expiresAt: number }>());
+  const signedPlaybackUrlRequestsRef = useRef(new Map<string, Promise<string>>());
+  const resolveCloudflarePlaybackUrl = useCallback(async (mediaItemId: string): Promise<string> => {
+    const cached = signedPlaybackUrlCacheRef.current.get(mediaItemId);
+    if (cached && cached.expiresAt > Date.now() + 60_000) return cached.url;
+
+    const pending = signedPlaybackUrlRequestsRef.current.get(mediaItemId);
+    if (pending) return pending;
+
+    const request = (async () => {
+      const endpointId = endpointIdRef.current;
+      const sessionId = sessionIdRef.current;
+      if (!endpointId || !sessionId) {
+        throw new Error('Active player endpoint session is not available');
+      }
+
+      const result = await callPlayerControl({
+        action: 'r2_playback_url',
+        player_id: PLAYER_ID,
+        media_item_id: mediaItemId,
+        endpoint_id: endpointId,
+        session_id: sessionId,
+      });
+      if (typeof result?.url !== 'string') {
+        throw new Error(result?.error || 'Player control returned no signed R2 URL');
+      }
+
+      const signedUrl = new URL(result.url);
+      const expiresAt = Number(signedUrl.searchParams.get('expires')) * 1000;
+      if (
+        signedUrl.origin !== R2_MEDIA_ORIGIN ||
+        !Number.isFinite(expiresAt) ||
+        expiresAt <= Date.now()
+      ) {
+        throw new Error('Player control returned an invalid signed R2 URL');
+      }
+      signedPlaybackUrlCacheRef.current.set(mediaItemId, { url: signedUrl.toString(), expiresAt });
+      return signedUrl.toString();
+    })();
+
+    signedPlaybackUrlRequestsRef.current.set(mediaItemId, request);
+    try {
+      return await request;
+    } finally {
+      signedPlaybackUrlRequestsRef.current.delete(mediaItemId);
+    }
+  }, []);
   // Karaoke / lyrics refs
   const lyricsDataRef = useRef<Array<{ startTimeMs?: number; endTimeMs?: number; words: string }> | null>(null);
   const lyricsMediaIdRef = useRef<string | null>(null);
@@ -711,10 +777,28 @@ function App() {
       
       // Load the next video immediately from the result
       if (result?.next_item) {
+        const nextMediaId =
+          result.next_item.media_item_id ??
+          result.next_item.id ??
+          result.next_item.current_media_id ??
+          null;
+        if (!nextMediaId || !result.next_item.url) {
+          console.error('[Player] Invalid next_item from queue_next:', {
+            id: nextMediaId,
+            title: result.next_item.title,
+            has_url: Boolean(result.next_item.url),
+          });
+          return;
+        }
+
+        const nextItemIsYouTube = isYouTubePlaybackUrl(result.next_item.url);
+        const nextPlaybackUrl = isCloudflareMediaUrl(result.next_item.url)
+          ? await resolveCloudflarePlaybackUrl(nextMediaId)
+          : result.next_item.url;
         console.log('[Player] Next item data:', {
-          media_item_id: result.next_item.media_item_id,
+          media_item_id: nextMediaId,
           title: result.next_item.title,
-          url: result.next_item.url,
+          cloudflare: isCloudflareMediaUrl(result.next_item.url),
           duration: result.next_item.duration,
           endpoint_id: endpointIdRef.current,
           session_id: sessionIdRef.current,
@@ -722,7 +806,7 @@ function App() {
 
         // Switch playback modes immediately from the queue_next result instead of
         // waiting for a follow-up realtime update to do it for us.
-        if (isYouTubePlaybackUrl(result.next_item.url)) {
+        if (nextItemIsYouTube) {
           if (localPlaybackUrlRef.current) {
             console.log('[Player] queue_next result is YouTube — clearing local/Cloudflare mode immediately');
             setLocalPlaybackUrl(null);
@@ -736,30 +820,17 @@ function App() {
             }
             teardownLocalAudioAnalyser();
           }
-        } else if (result.next_item.url && result.next_item.url !== localPlaybackUrlRef.current) {
+        } else if (nextPlaybackUrl !== localPlaybackUrlRef.current) {
           console.log('[Player] queue_next result is local/Cloudflare — activating <video> immediately');
-          localPlaybackUrlRef.current = result.next_item.url;
-          setLocalPlaybackUrl(result.next_item.url);
+          localPlaybackUrlRef.current = nextPlaybackUrl;
+          setLocalPlaybackUrl(nextPlaybackUrl);
         }
-        
-        const nextMediaId =
-          result.next_item.media_item_id ??
-          result.next_item.id ??
-          result.next_item.current_media_id ??
-          null;
-
-        if (!nextMediaId || !result.next_item.url) {
-          console.error('[Player] Invalid next_item from queue_next:', result.next_item);
-          return;
-        }
-
-        const nextItemIsYouTube = isYouTubePlaybackUrl(result.next_item.url);
 
         const nextMedia: MediaItem = {
           id: nextMediaId,
           title: result.next_item.title || 'Unknown',
           artist: result.next_item.artist || 'Unknown',
-          url: result.next_item.url,
+          url: nextPlaybackUrl,
           duration: result.next_item.duration || 0,
           source_id: result.next_item.source_id || '',
           source_type: result.next_item.source_type || (nextItemIsYouTube ? 'youtube' : 'cloudflare'),
@@ -767,7 +838,11 @@ function App() {
           fetched_at: new Date().toISOString(),
           metadata: result.next_item.metadata || {},
         };
-        console.log('[Player] Loading next media from queue_next result:', nextMedia);
+        console.log('[Player] Loading next media from queue_next result:', {
+          id: nextMedia.id,
+          title: nextMedia.title,
+          source_type: nextMedia.source_type,
+        });
         
         // If this was a skip, mark it so we can fade in when video starts
         if (isSkip) {
@@ -808,9 +883,14 @@ function App() {
           });
 
           shouldAutoplayCurrentMediaRef.current = latest.state === 'playing' || latest.state === 'loading';
-          setStatus(latest);
-
-          const latestPlaybackUrl = latest.local_url || latest.current_media?.url || null;
+          let latestPlaybackUrl = latest.local_url || latest.current_media?.url || null;
+          if (latest.source === 'cloudflare' && latest.current_media_id) {
+            latestPlaybackUrl = await resolveCloudflarePlaybackUrl(latest.current_media_id);
+          }
+          const latestForState = latest.source === 'cloudflare'
+            ? { ...latest, local_url: latestPlaybackUrl }
+            : latest;
+          setStatus(latestForState);
           const latestMediaIsYouTube = isYouTubePlaybackUrl(latestPlaybackUrl);
           if ((latest.source === 'local' || latest.source === 'cloudflare') && latestPlaybackUrl && !latestMediaIsYouTube) {
             localPlaybackUrlRef.current = latestPlaybackUrl;
@@ -1278,8 +1358,6 @@ function App() {
 
         sessionIdRef.current = sessionId;
         endpointIdRef.current = endpointId;
-        setCurrentSessionId(sessionId);
-        setCurrentEndpointId(endpointId);
 
         console.log('[Player] Registering session:', sessionId, 'endpoint_id:', endpointId, 'stored_endpoint_id:', storedEndpointId);
         
@@ -1294,6 +1372,8 @@ function App() {
           user_agent: navigator.userAgent,
         });
 
+        setCurrentSessionId(sessionId);
+        setCurrentEndpointId(endpointId);
         // Store whether this player is a slave (not priority)
         setIsSlavePlayer(!sessionResult.is_priority);
 
@@ -1354,6 +1434,7 @@ function App() {
 
   // Subscribe to player_status updates from Supabase
   useEffect(() => {
+    if (!currentEndpointId || !currentSessionId) return;
     console.log('[Player] Subscribing to player status...');
     const prevStateRef = { current: status?.state };
     
@@ -1363,10 +1444,25 @@ function App() {
       const newState = newStatus.state;
       const newMediaId = newStatus.current_media_id;
       const oldMediaId = currentMediaIdRef.current;
-      const statusPlaybackUrl =
+      let statusPlaybackUrl =
         newStatus.local_url ||
         newStatus.current_media?.url ||
         null;
+      const statusIsCloudflare =
+        newStatus.source === 'cloudflare' ||
+        newStatus.current_media?.source_type === 'cloudflare';
+      if (statusIsCloudflare && newMediaId) {
+        try {
+          statusPlaybackUrl = await resolveCloudflarePlaybackUrl(newMediaId);
+        } catch (error) {
+          console.error('[Player] Unable to obtain authorized Cloudflare playback URL:', error);
+          await reportPlaybackFailure('r2_signed_url_unavailable', {
+            media_item_id: newMediaId,
+            playback_source: 'cloudflare',
+          }).catch(() => {});
+          return;
+        }
+      }
 
       const statusIsLocalOrCloudflare =
         !!statusPlaybackUrl &&
@@ -1388,6 +1484,9 @@ function App() {
               (statusIsLocalOrCloudflare ? 'cloudflare' : 'youtube'),
           }
         : null;
+      const statusForState = statusIsCloudflare
+        ? { ...newStatus, local_url: statusPlaybackUrl }
+        : newStatus;
 
       const expectedStatusYouTubeId = statusPlaybackUrl ? extractYouTubeId(statusPlaybackUrl) : null;
       const iframeMatchesStatus =
@@ -1425,7 +1524,7 @@ function App() {
       if (statusIsLocalOrCloudflare) {
         if (statusPlaybackUrl !== localPlaybackUrlRef.current) {
           console.log(`[Player][realtime] source=${newStatus.source} → activating <video>`);
-          console.log(`[Player][realtime]   media_id=${newMediaId}  url=${statusPlaybackUrl}`);
+          console.log(`[Player][realtime]   media_id=${newMediaId}`);
           lastPlaybackFailureKeyRef.current = null;
           lastRecoveryKeyRef.current = null;
           localPlaybackUrlRef.current = statusPlaybackUrl;
@@ -1504,7 +1603,7 @@ function App() {
       }
       
       prevStateRef.current = newState;
-      setStatus(newStatus);
+      setStatus(statusForState);
 
       if (newMediaId && newMediaId !== oldMediaId) {
         shouldAutoplayCurrentMediaRef.current = newState === 'playing' || newState === 'loading';
@@ -1531,7 +1630,7 @@ function App() {
       console.log('[Player] Unsubscribing from player status');
       subscription.unsubscribe();
     };
-  }, [fadeIn, fadeOut, isYouTubePlaybackUrl, reportEndedAndNext, stopSkippedPlaybackAfterFade, teardownLocalAudioAnalyser]);
+  }, [currentEndpointId, currentSessionId, fadeIn, fadeOut, isYouTubePlaybackUrl, reportEndedAndNext, reportPlaybackFailure, resolveCloudflarePlaybackUrl, stopSkippedPlaybackAfterFade, teardownLocalAudioAnalyser]);
 
   // Subscribe to player settings (to watch karaoke_mode)
   useEffect(() => {
@@ -1955,7 +2054,7 @@ function App() {
       }
       const videoId = extractYouTubeId(currentMedia.url);
       if (!videoId) {
-        console.error('[YTM] Could not extract YouTube ID from:', currentMedia.url);
+        console.error('[YTM] Could not extract YouTube ID from current media URL');
         return;
       }
       currentMediaIdRef.current = currentMedia.id;
@@ -2001,7 +2100,7 @@ function App() {
 
     const youtubeId = extractYouTubeId(currentMedia.url);
     if (!youtubeId) {
-      console.error('[Player] Could not extract YouTube ID from:', currentMedia.url);
+      console.error('[Player] Could not extract YouTube ID from current media URL');
       reportPlaybackFailure('youtube_id_extract_failed', {
         media_item_id: currentMedia.id,
         url: currentMedia.url,
@@ -2291,7 +2390,7 @@ function App() {
           style={{ objectFit: 'cover', objectPosition: 'center center', background: 'black' }}
           onPlay={async () => {
             const v = localVideoRef.current;
-            console.log(`[Player][local-video] ▶ PLAY  src=${localPlaybackUrl}  duration=${v ? v.duration.toFixed(1) + 's' : '?'}`);
+            console.log(`[Player][local-video] ▶ PLAY  src=${redactMediaUrl(localPlaybackUrl)}  duration=${v ? v.duration.toFixed(1) + 's' : '?'}`);
             videoHasPlayedRef.current = true;
             resetSilenceTracking(false);
             if (skipRestorePendingRef.current && v) {
@@ -2328,7 +2427,7 @@ function App() {
             reportPlaybackFailure('local_or_cloudflare_video_error', {
               media_item_id: currentMediaIdRef.current,
               playback_source: status?.source ?? 'local',
-              local_url: localPlaybackUrl,
+              local_url: redactMediaUrl(localPlaybackUrl),
             }).catch(() => {});
             setLocalPlaybackUrl(null);
             reportEndedAndNext(false);

@@ -1,0 +1,16 @@
+name = "djamms-r2-gateway"
+main = "src/index.js"
+compatibility_date = "2026-12-11"
+workers_dev = false
+preview_urls = false
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "djamms-v1"
+
+[vars]
+R2_URL_SIGNING_ORIGIN = "https://cloudflare.djamms.app"
+
+# Set R2_URL_SIGNING_PUBLIC_KEY to the base64-encoded P-256 SPKI public key
+# through the Worker deployment configuration. The matching private key is
+# stored only as a Supabase Edge Function secret.

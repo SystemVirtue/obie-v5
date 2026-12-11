@@ -72,6 +72,32 @@ import { CSS } from '@dnd-kit/utilities';
 // ─────────────────────────────────────────────────────────────────────────────
 
 const PLAYER_ID = '00000000-0000-0000-0000-000000000001';
+const R2_MEDIA_ORIGIN = 'https://cloudflare.djamms.app';
+
+function isR2MediaUrl(value: string | null | undefined): boolean {
+  if (!value) return false;
+  try {
+    return new URL(value).origin === R2_MEDIA_ORIGIN;
+  } catch {
+    return false;
+  }
+}
+
+async function signAdminMediaThumbnails(mediaItemIds: string[]): Promise<Record<string, string>> {
+  if (!mediaItemIds.length) return {};
+  const { data, error } = await supabase.functions.invoke('r2-sync', {
+    body: {
+      action: 'sign_media_thumbnails',
+      player_id: PLAYER_ID,
+      media_item_ids: mediaItemIds,
+    },
+  });
+  if (error) throw error;
+  if (!data?.thumbnails || typeof data.thumbnails !== 'object') {
+    throw new Error('R2 media thumbnail signing returned no results');
+  }
+  return data.thumbnails as Record<string, string>;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PREFERENCES  (localStorage-backed font size + accent colour)
@@ -769,7 +795,11 @@ function SearchPanel() {
     try {
       const [ytSettled, r2Settled] = await Promise.allSettled([
         callKioskHandler({ action: 'search', query: trimmed }) as Promise<{ videos?: AdminSearchResult[] }>,
-        callKioskHandler({ action: 'search_r2', query: trimmed }) as Promise<{ videos?: AdminSearchResult[] }>,
+        callKioskHandler({
+          action: 'search_r2',
+          query: trimmed,
+          player_id: PLAYER_ID,
+        }) as Promise<{ videos?: AdminSearchResult[] }>,
       ]);
       const ytVideos = ytSettled.status === 'fulfilled' ? (ytSettled.value?.videos ?? []) : [];
       const r2Videos = r2Settled.status === 'fulfilled' ? (r2Settled.value?.videos ?? []) : [];
@@ -1068,7 +1098,28 @@ function BrowseLibraryPanel() {
         const { data, error } = await req;
         if (error) throw error;
         if (!cancelled) {
-          setItems(((data ?? []) as LibraryBrowseItem[]).map((item) => ({ ...item, source: 'cloudflare' as const })));
+          const files = (data ?? []) as LibraryBrowseItem[];
+          if (!files.length) {
+            setItems([]);
+            return;
+          }
+          const { data: signedData, error: signingError } = await supabase.functions.invoke('r2-sync', {
+            body: {
+              action: 'sign_thumbnails',
+              player_id: PLAYER_ID,
+              file_ids: files.map((item) => item.id),
+            },
+          });
+          if (signingError) throw signingError;
+          const thumbnails = signedData?.thumbnails as Record<string, string | null> | undefined;
+          if (!thumbnails) throw new Error('R2 thumbnail signing returned no results');
+          if (!cancelled) {
+            setItems(files.map((item) => ({
+              ...item,
+              thumbnail: thumbnails[item.id] ?? null,
+              source: 'cloudflare' as const,
+            })));
+          }
         }
       } catch (error) {
         console.error('[BrowseLibrary] Failed to load R2 files:', error);
@@ -3342,13 +3393,47 @@ function App() {
   // Realtime subscriptions — deps intentionally omit isSkipping; use ref to avoid subscription churn
   useEffect(() => {
     if (!user) return;
-    const q = subscribeToQueue(PLAYER_ID, setQueue);
+    let active = true;
+    const q = subscribeToQueue(PLAYER_ID, (items) => {
+      setQueue(items);
+      const mediaIds = items
+        .filter((item) => isR2MediaUrl(item.media_item?.thumbnail))
+        .map((item) => item.media_item_id);
+      signAdminMediaThumbnails(mediaIds)
+        .then((thumbnails) => {
+          if (!active) return;
+          setQueue((current) => current.map((item) => {
+            const thumbnail = thumbnails[item.media_item_id];
+            return thumbnail && item.media_item
+              ? { ...item, media_item: { ...item.media_item, thumbnail } }
+              : item;
+          }));
+        })
+        .catch((error) => console.error('[admin] Failed to sign queue thumbnails:', error));
+    });
     const s = subscribeToPlayerStatus(PLAYER_ID, (ns) => {
       setStatus(ns);
       if (isSkippingRef.current && (ns.state === 'playing' || ns.state === 'loading')) setIsSkipping(false);
+      if (ns.source === 'cloudflare' && ns.current_media_id && isR2MediaUrl(ns.current_media?.thumbnail)) {
+        const mediaItemId = ns.current_media_id;
+        signAdminMediaThumbnails([mediaItemId])
+          .then((thumbnails) => {
+            if (!active || !thumbnails[mediaItemId] || !ns.current_media) return;
+            setStatus((current) => current?.current_media_id === mediaItemId
+              ? {
+                  ...current,
+                  current_media: {
+                    ...current.current_media!,
+                    thumbnail: thumbnails[mediaItemId],
+                  },
+                }
+              : current);
+          })
+          .catch((error) => console.error('[admin] Failed to sign current-media thumbnail:', error));
+      }
     });
     const ps = subscribeToPlayerSettings(PLAYER_ID, setSettings);
-    return () => { q.unsubscribe(); s.unsubscribe(); ps.unsubscribe(); };
+    return () => { active = false; q.unsubscribe(); s.unsubscribe(); ps.unsubscribe(); };
   }, [user]);
 
   useEffect(() => {

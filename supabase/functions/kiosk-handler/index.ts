@@ -3,6 +3,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { getAuthenticatedUserId, userOwnsPlayer } from '../_shared/authorization.ts';
 import { corsHeaders } from '../_shared/cors.ts';
+import { createSignedR2Url, getR2ObjectKeyFromUrl, R2_URL_TTL } from '../_shared/r2-signing.ts';
 
 const DEFAULT_PLAYER_ID = '00000000-0000-0000-0000-000000000001';
 const BLOCKING_PLAYABILITY_STATUSES = new Set(['unknown', 'embed_blocked', 'restricted', 'unavailable', 'invalid', 'check_failed']);
@@ -869,6 +870,31 @@ Deno.serve(async (req)=>{
     if (action === 'search_r2') {
       const query = (body.query || '').trim();
       try {
+        const sessionId = typeof body.session_id === 'string' ? body.session_id : '';
+        const requestedPlayerId = typeof body.player_id === 'string' ? body.player_id : DEFAULT_PLAYER_ID;
+        if (sessionId) {
+          const sessionResolution = await resolveKioskSessionPlayer(
+            supabase,
+            sessionId,
+            requestedPlayerId,
+          );
+          if (sessionResolution.response) return sessionResolution.response;
+        } else {
+          const userId = await getAuthenticatedUserId(req);
+          if (!userId) {
+            return new Response(JSON.stringify({ error: 'Authentication required' }), {
+              status: 401,
+              headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            });
+          }
+          if (!await userOwnsPlayer(supabase, userId, requestedPlayerId)) {
+            return new Response(JSON.stringify({ error: 'Not authorized for this player' }), {
+              status: 403,
+              headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            });
+          }
+        }
+
         let dbQuery = supabase
           .from('r2_files')
           .select('*')
@@ -895,18 +921,34 @@ Deno.serve(async (req)=>{
         }
 
         // Map r2_files to the same SearchResult shape as YouTube results
-        const videos = (files || []).map((f: any) => ({
-          id: f.id,
-          title: f.title || f.file_name,
-          artist: f.artist || null,
-          channelTitle: f.artist || 'Cloudflare R2',
-          thumbnail: f.thumbnail || '',
-          thumbnailUrl: f.thumbnail || '',
-          url: f.public_url,
-          videoUrl: f.public_url,
-          duration: f.duration || null,
-          source: 'cloudflare',
-        }));
+        const mediaBaseUrl = Deno.env.get('CLOUDFLARE_R2_PUBLIC_URL')?.trim() ?? '';
+        const signingKey = Deno.env.get('R2_URL_SIGNING_PRIVATE_KEY')?.trim() ?? '';
+        const videos = [];
+        for (const f of files || []) {
+          const thumbnailKey = f.thumbnail
+            ? getR2ObjectKeyFromUrl(f.thumbnail, mediaBaseUrl)
+            : null;
+          const thumbnail = thumbnailKey
+            ? await createSignedR2Url(
+                thumbnailKey,
+                mediaBaseUrl,
+                signingKey,
+                R2_URL_TTL.thumbnail,
+              )
+            : '';
+          videos.push({
+            id: f.id,
+            title: f.title || f.file_name,
+            artist: f.artist || null,
+            channelTitle: f.artist || 'Cloudflare R2',
+            thumbnail,
+            thumbnailUrl: thumbnail,
+            url: f.public_url,
+            videoUrl: f.public_url,
+            duration: f.duration || null,
+            source: 'cloudflare',
+          });
+        }
 
         return new Response(JSON.stringify({ videos }), {
           status: 200,

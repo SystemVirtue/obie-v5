@@ -20,6 +20,11 @@ import {
   mergeSearchResults,
   type SearchResult,
 } from '../_shared/search-merge.ts';
+import {
+  createSignedR2Url,
+  getR2ObjectKeyFromUrl,
+  R2_URL_TTL,
+} from '../_shared/r2-signing.ts';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MIN_SECRET_LENGTH = 32;
@@ -426,6 +431,14 @@ interface LibraryRow {
   youtube_id: string | null;
 }
 
+interface R2FileRow {
+  id: string;
+  bucket_name: string;
+  object_key: string;
+  public_url: string;
+  thumbnail: string | null;
+}
+
 interface ScraperVideo {
   id?: string;
   title?: string;
@@ -443,19 +456,31 @@ interface ScraperVideo {
  * guest_request_song already resolves back to a media_items row, so the
  * request path is byte-for-byte what it was before YouTube existed.
  */
-function mapLibraryRow(row: LibraryRow): SearchResult {
-  const url = row.public_url ?? '';
+async function mapLibraryRow(row: LibraryRow, file: R2FileRow): Promise<SearchResult> {
+  const mediaBaseUrl = env('CLOUDFLARE_R2_PUBLIC_URL');
+  const signingKey = env('R2_URL_SIGNING_PRIVATE_KEY');
+  const thumbnailKey = file.thumbnail
+    ? getR2ObjectKeyFromUrl(file.thumbnail, mediaBaseUrl)
+    : null;
+  const thumbnail = thumbnailKey
+    ? await createSignedR2Url(
+        thumbnailKey,
+        mediaBaseUrl,
+        signingKey,
+        R2_URL_TTL.thumbnail,
+      )
+    : null;
   return {
     id: row.id,
     source: 'cloudflare',
-    source_id: url,
+    source_id: `cloudflare:${file.object_key}`,
     source_type: 'cloudflare',
     title: row.title,
     artist: row.artist,
     duration: row.duration,
-    thumbnail: row.thumbnail,
-    url,
-    public_url: row.public_url,
+    thumbnail,
+    url: file.public_url,
+    public_url: file.public_url,
     is_karaoke: row.is_karaoke === true,
     youtube_id: row.youtube_id,
   };
@@ -564,7 +589,29 @@ async function handleSearch(req: Request, claims: GuestClaims, body: Record<stri
     return json(req, { ok: false, error_code: 'server_error' }, 500);
   }
 
-  const library = (Array.isArray(data) ? data : []).map((row) => mapLibraryRow(row as LibraryRow));
+  const libraryRows = (Array.isArray(data) ? data : []) as LibraryRow[];
+  const filesById = new Map<string, R2FileRow>();
+  if (libraryRows.length) {
+    const { data: files, error: filesError } = await supabase
+      .from('r2_files')
+      .select('id, bucket_name, object_key, public_url, thumbnail')
+      .in('id', libraryRows.map((row) => row.id));
+    if (filesError) {
+      console.error('[guest-request] R2 search enrichment failed:', filesError.code ?? 'unknown');
+      return json(req, { ok: false, error_code: 'server_error' }, 500);
+    }
+    for (const file of (files ?? []) as R2FileRow[]) filesById.set(file.id, file);
+  }
+
+  const library: SearchResult[] = [];
+  for (const row of libraryRows) {
+    const file = filesById.get(row.id);
+    if (!file) {
+      console.error('[guest-request] R2 search result is missing its source file');
+      return json(req, { ok: false, error_code: 'server_error' }, 500);
+    }
+    library.push(await mapLibraryRow(row, file));
+  }
 
   // The venue's own catalogue is always first, and any YouTube row it already
   // covers is dropped, so a song never appears twice.
@@ -695,30 +742,63 @@ async function handleMine(req: Request, claims: GuestClaims) {
 }
 
 async function handleRequest(req: Request, claims: GuestClaims, body: Record<string, unknown>) {
-  const sourceId = readString(body, 'source_id', 300);
-  const title = readString(body, 'title', 300);
-  const url = readString(body, 'url', 1000);
-
+  const sourceId = readString(body, 'source_id', 1100);
   if (!sourceId) return badRequest(req, 'source_id is required');
-  if (!title) return badRequest(req, 'title is required');
-  if (!url) return badRequest(req, 'url is required');
-
-  const artist = typeof body.artist === 'string' ? body.artist.slice(0, 300) : null;
-  const thumbnail = typeof body.thumbnail === 'string' ? body.thumbnail.slice(0, 1000) : null;
-  const durationRaw = Number(body.duration);
-  const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.trunc(durationRaw) : null;
   // Whitelisted: media_items.source_type has no CHECK constraint, so anything
   // else would be stored verbatim. Unknown values fall back to the previous
   // default rather than being rejected, so an older client keeps working.
   const requestedType = typeof body.source_type === 'string' ? body.source_type.slice(0, 40) : '';
-  const sourceType = GUEST_SOURCE_TYPES.includes(requestedType) ? requestedType : 'cloudflare';
-  const metadata = body.metadata && typeof body.metadata === 'object' ? body.metadata : null;
+  const sourceType = GUEST_SOURCE_TYPES.includes(requestedType)
+    ? requestedType
+    : sourceId.startsWith('youtube:') ? 'youtube' : 'cloudflare';
+  let title = readString(body, 'title', 300);
+  let url = readString(body, 'url', 1000);
+  let artist = typeof body.artist === 'string' ? body.artist.slice(0, 300) : null;
+  let thumbnail = typeof body.thumbnail === 'string' ? body.thumbnail.slice(0, 1000) : null;
+  let durationRaw = Number(body.duration);
+  let duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.trunc(durationRaw) : null;
+  let metadata = body.metadata && typeof body.metadata === 'object' ? body.metadata : null;
+  let trustedSourceId = sourceId;
 
-  const { data, error } = await db().rpc('guest_request_song', {
+  const supabase = db();
+  if (sourceType === 'cloudflare') {
+    const publicBaseUrl = env('CLOUDFLARE_R2_PUBLIC_URL');
+    const objectKey = sourceId.startsWith('cloudflare:')
+      ? sourceId.slice('cloudflare:'.length)
+      : getR2ObjectKeyFromUrl(sourceId, publicBaseUrl);
+    if (!objectKey || objectKey.split('/').some((part) => !part || part === '.' || part === '..')) {
+      return json(req, { ok: false, error_code: 'invalid_media' }, 400);
+    }
+
+    const { data: file, error: fileError } = await supabase
+      .from('r2_files')
+      .select('bucket_name, object_key, title, file_name, artist, duration, thumbnail, public_url')
+      .eq('bucket_name', env('CLOUDFLARE_R2_BUCKET_NAME') || 'djamms-v1')
+      .eq('object_key', objectKey)
+      .maybeSingle();
+    if (fileError) {
+      console.error('[guest-request] R2 request lookup failed:', fileError.code ?? 'unknown');
+      return json(req, { ok: false, error_code: 'server_error' }, 500);
+    }
+    if (!file) return json(req, { ok: false, error_code: 'not_found' }, 404);
+
+    trustedSourceId = `cloudflare:${file.object_key}`;
+    title = file.title || file.file_name;
+    url = file.public_url;
+    artist = file.artist;
+    thumbnail = file.thumbnail;
+    duration = file.duration;
+    metadata = { bucket: file.bucket_name, object_key: file.object_key };
+  }
+
+  if (!title) return badRequest(req, 'title is required');
+  if (!url) return badRequest(req, 'url is required');
+
+  const { data, error } = await supabase.rpc('guest_request_song', {
     p_player_id: claims.pid,
     p_device_id: claims.did,
     p_session_id: claims.sid,
-    p_source_id: sourceId,
+    p_source_id: trustedSourceId,
     p_title: title,
     p_artist: artist,
     p_url: url,
@@ -740,11 +820,11 @@ async function handleRequest(req: Request, claims: GuestClaims, body: Record<str
     // EDIT FOUR: the guest already holds the queue slot, so line the song up
     // behind it rather than turning them away. Promotion happens server-side
     // once the slot frees up, so this works even if they close the page.
-    const staged = await db().rpc('guest_stage_request', {
+    const staged = await supabase.rpc('guest_stage_request', {
       p_player_id: claims.pid,
       p_device_id: claims.did,
       p_session_id: claims.sid,
-      p_source_id: sourceId,
+      p_source_id: trustedSourceId,
       p_title: title,
       p_artist: artist,
       p_url: url,
