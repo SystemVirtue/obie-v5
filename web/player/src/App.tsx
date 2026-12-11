@@ -117,6 +117,8 @@ function App() {
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const localAudioContextRef = useRef<AudioContext | null>(null);
   const localAudioSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
+  const localVolumeGainRef = useRef<GainNode | null>(null);
+  const localVolumeValueRef = useRef(75);
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
   const localLevelerRef = useRef<DynamicsCompressorNode | null>(null);
   const localMakeupGainRef = useRef<GainNode | null>(null);
@@ -220,6 +222,9 @@ function App() {
 
   const getActivePlaybackVolume = useCallback((): number => {
     if (localPlaybackUrlRef.current && localVideoRef.current) {
+      if (localAudioElementRef.current === localVideoRef.current && localVolumeGainRef.current) {
+        return localVolumeValueRef.current;
+      }
       return clampVolume(localVideoRef.current.volume * 100);
     }
     if (playerRef.current) {
@@ -233,7 +238,20 @@ function App() {
     const nextVolume = clampVolume(volume);
 
     if (localVideoRef.current) {
-      localVideoRef.current.volume = nextVolume / 100;
+      const video = localVideoRef.current;
+      const volumeGain = localVolumeGainRef.current;
+      localVolumeValueRef.current = nextVolume;
+      if (localAudioElementRef.current === video && volumeGain) {
+        video.volume = 1;
+        const audioContext = localAudioContextRef.current;
+        if (audioContext?.state === 'running') {
+          volumeGain.gain.setTargetAtTime(nextVolume / 100, audioContext.currentTime, 0.02);
+        } else {
+          volumeGain.gain.value = nextVolume / 100;
+        }
+      } else {
+        video.volume = nextVolume / 100;
+      }
     }
     if (playerRef.current) {
       if (typeof playerRef.current.setVolume === 'function') {
@@ -571,12 +589,18 @@ function App() {
   }, []);
 
   const teardownLocalAudioAnalyser = useCallback(() => {
+    const audioElement = localAudioElementRef.current;
+    if (audioElement && audioElement === localVideoRef.current && localVolumeGainRef.current) {
+      audioElement.volume = localVolumeValueRef.current / 100;
+    }
     localAudioSourceRef.current?.disconnect();
+    localVolumeGainRef.current?.disconnect();
     localLevelerRef.current?.disconnect();
     localMakeupGainRef.current?.disconnect();
     localLimiterRef.current?.disconnect();
     localAnalyserRef.current?.disconnect();
     localAudioSourceRef.current = null;
+    localVolumeGainRef.current = null;
     localLevelerRef.current = null;
     localMakeupGainRef.current = null;
     localLimiterRef.current = null;
@@ -620,13 +644,25 @@ function App() {
     if (!video) return false;
 
     if (localAudioElementRef.current === video && localAnalyserRef.current && localWaveformRef.current) {
-      if (localAudioContextRef.current?.state === 'suspended') {
+      const audioContext = localAudioContextRef.current;
+      if (audioContext?.state === 'suspended') {
         try {
-          await localAudioContextRef.current.resume();
+          await audioContext.resume();
         } catch (error) {
           console.warn('[Player] Could not resume the local audio processing context', error);
         }
       }
+      if (audioContext?.state !== 'running') {
+        console.warn('[Player] Local audio processing remains suspended');
+        return false;
+      }
+      video.volume = 1;
+      localVolumeValueRef.current = getConfiguredVolume();
+      localVolumeGainRef.current?.gain.setTargetAtTime(
+        localVolumeValueRef.current / 100,
+        audioContext.currentTime,
+        0.02,
+      );
       configureLocalAudioLeveling(!!settings?.auto_level_enabled);
       return true;
     }
@@ -640,6 +676,17 @@ function App() {
     }
 
     const audioContext = new AudioContextCtor();
+    try {
+      await audioContext.resume();
+      if (audioContext.state !== 'running') {
+        throw new Error(`AudioContext is ${audioContext.state}`);
+      }
+    } catch (error) {
+      audioContext.close().catch(() => {});
+      console.warn('[Player] Audio processing could not start; preserving direct media playback', error);
+      return false;
+    }
+
     let sourceNode: MediaElementAudioSourceNode;
     try {
       sourceNode = audioContext.createMediaElementSource(video);
@@ -652,33 +699,35 @@ function App() {
     const makeupGain = audioContext.createGain();
     const limiter = audioContext.createDynamicsCompressor();
     const analyser = audioContext.createAnalyser();
+    const volumeGain = audioContext.createGain();
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.85;
+    volumeGain.gain.value = getConfiguredVolume() / 100;
 
     sourceNode.connect(leveler);
     leveler.connect(makeupGain);
     makeupGain.connect(limiter);
     limiter.connect(analyser);
-    analyser.connect(audioContext.destination);
+    analyser.connect(volumeGain);
+    volumeGain.connect(audioContext.destination);
 
     localAudioContextRef.current = audioContext;
     localAudioSourceRef.current = sourceNode;
+    localVolumeGainRef.current = volumeGain;
+    localVolumeValueRef.current = getConfiguredVolume();
     localLevelerRef.current = leveler;
     localMakeupGainRef.current = makeupGain;
     localLimiterRef.current = limiter;
     localAnalyserRef.current = analyser;
     localAudioElementRef.current = video;
     localWaveformRef.current = new Uint8Array(analyser.fftSize);
+    video.volume = 1;
 
     configureLocalAudioLeveling(!!settings?.auto_level_enabled);
-    try {
-      await audioContext.resume();
-    } catch (error) {
-      console.warn('[Player] Could not resume the local audio processing context', error);
-    }
     return true;
   }, [
     configureLocalAudioLeveling,
+    getConfiguredVolume,
     settings?.auto_level_enabled,
     settings?.silence_skip_enabled,
     teardownLocalAudioAnalyser,
