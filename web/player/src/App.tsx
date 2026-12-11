@@ -73,7 +73,7 @@ function App() {
   const [status, setStatus] = useState<PlayerStatus | null>(null);
   const [currentMedia, setCurrentMedia] = useState<MediaItem | null>(null);
   const [settings, setSettings] = useState<PlayerSettings | null>(null);
-  const [isSlavePlayer, setIsSlavePlayer] = useState(false); // Track if this is a slave player
+  const [isSlavePlayer, setIsSlavePlayer] = useState(true);
   const [identifyUntil, setIdentifyUntil] = useState<number | null>(null);
   const [currentEndpointId, setCurrentEndpointId] = useState<string | null>(null);
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -389,8 +389,8 @@ function App() {
       action: 'register_session',
       session_id: sessionId,
       endpoint_id: endpointId,
-      stored_player_id: localStorage.getItem('obie_priority_player_id') || undefined,
-      stored_endpoint_id: localStorage.getItem('obie_priority_endpoint_id') || undefined,
+      stored_player_id: sessionStorage.getItem('obie_priority_player_id') || undefined,
+      stored_endpoint_id: sessionStorage.getItem('obie_priority_endpoint_id') || undefined,
       origin: window.location.origin,
       user_agent: navigator.userAgent,
       initiator: 'player_client',
@@ -1509,17 +1509,16 @@ function App() {
           console.warn('[Player] No playlist available');
         }
 
-        // Register this player instance as a potential priority player.
-        // endpointId is stable for a browser endpoint; sessionId changes per page load.
+        // Keep endpoint identity per tab so multiple Player tabs don't impersonate one endpoint.
         const sessionId = crypto.randomUUID();
-        let endpointId = localStorage.getItem('obie_player_endpoint_id');
+        let endpointId = sessionStorage.getItem('obie_player_endpoint_id');
         if (!endpointId) {
           endpointId = crypto.randomUUID();
-          localStorage.setItem('obie_player_endpoint_id', endpointId);
+          sessionStorage.setItem('obie_player_endpoint_id', endpointId);
         }
 
-        const storedPlayerId = localStorage.getItem('obie_priority_player_id');
-        const storedEndpointId = localStorage.getItem('obie_priority_endpoint_id');
+        const storedPlayerId = sessionStorage.getItem('obie_priority_player_id');
+        const storedEndpointId = sessionStorage.getItem('obie_priority_endpoint_id');
 
         sessionIdRef.current = sessionId;
         endpointIdRef.current = endpointId;
@@ -1559,11 +1558,11 @@ function App() {
       const slave = endpoint.role !== 'master';
       setIsSlavePlayer(slave);
       if (!slave) {
-        localStorage.setItem('obie_priority_player_id', PLAYER_ID);
-        localStorage.setItem('obie_priority_endpoint_id', currentEndpointId);
+        sessionStorage.setItem('obie_priority_player_id', PLAYER_ID);
+        sessionStorage.setItem('obie_priority_endpoint_id', currentEndpointId);
       } else {
-        localStorage.removeItem('obie_priority_player_id');
-        localStorage.removeItem('obie_priority_endpoint_id');
+        sessionStorage.removeItem('obie_priority_player_id');
+        sessionStorage.removeItem('obie_priority_endpoint_id');
       }
 
       if (endpoint.identify_until) {

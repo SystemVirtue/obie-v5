@@ -2073,6 +2073,12 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
         if (a.role !== b.role) return a.role === 'master' ? -1 : 1;
         return new Date(b.last_seen || b.connected_at).getTime() - new Date(a.last_seen || a.connected_at).getTime();
       });
+    const offlineEndpointCount = connectedEndpoints.filter(endpoint => !endpointIsActive(endpoint)).length;
+    const recentOfflineEndpoints = [...connectedEndpoints]
+      .filter(endpoint => !endpointIsActive(endpoint))
+      .sort((a, b) => new Date(b.last_seen || b.connected_at).getTime() - new Date(a.last_seen || a.connected_at).getTime())
+      .slice(0, 5);
+    const displayedEndpoints = [...activeEndpoints, ...recentOfflineEndpoints];
 
     const leftContent = <>
       <SettingsRow label="Shuffle Playlist when loaded" desc="Randomly reorder Up Next when a new playlist is loaded (Now Playing is never moved)"><Toggle checked={!!local.shuffle} onChange={() => handleToggle('shuffle')} /></SettingsRow>
@@ -2278,13 +2284,13 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
             <div style={{ minWidth: 0, padding: 18, borderRadius: 14, background: 'rgba(255,255,255,0.025)', border: '1px solid var(--border)' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
                 <div>
-                  <div style={{ fontFamily: 'var(--font-display)', fontSize: 16, fontWeight: 600, color: '#fff' }}>Connected Players</div>
+                  <div style={{ fontFamily: 'var(--font-display)', fontSize: 16, fontWeight: 600, color: '#fff' }}>Player Endpoints</div>
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.35)', marginTop: 4 }}>
-                    Realtime endpoint roster. Hover a row to identify or promote a live player.
+                    Live endpoints and the five most recently seen offline endpoints. Hover a live row to identify or promote it.
                   </div>
                 </div>
                 <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.45)' }}>
-                  {activeEndpoints.length} connected
+                  {activeEndpoints.length} connected · {offlineEndpointCount} offline
                 </div>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(180px, 1.1fr) 120px 120px minmax(190px, 1fr)', gap: 12, padding: '0 0 10px', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
@@ -2293,14 +2299,17 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
                 ))}
               </div>
               <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {activeEndpoints.length === 0 ? (
+                {displayedEndpoints.length === 0 ? (
                   <div style={{ padding: '18px 14px', borderRadius: 12, border: '1px dashed rgba(255,255,255,0.1)', color: 'rgba(255,255,255,0.45)', fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                    No connected player endpoints detected.
+                    No player endpoints recorded yet.
                   </div>
-                ) : activeEndpoints.map(endpoint => {
+                ) : displayedEndpoints.map(endpoint => {
                   const isHovered = hoveredEndpointId === endpoint.endpoint_id;
-                  const isMaster = endpoint.role === 'master';
-                  const canPromote = endpoint.role === 'slave' && endpointIsActive(endpoint);
+                  const isActive = endpointIsActive(endpoint);
+                  const isMaster = endpoint.role === 'master' && isActive;
+                  const roleLabel = endpoint.role === 'master' && !isActive ? 'Former master' : endpoint.role === 'master' ? 'Master' : 'Slave';
+                  const statusLabel = isActive ? 'Connected' : endpoint.status === 'connected' ? 'Stale' : 'Disconnected';
+                  const canPromote = endpoint.role === 'slave' && isActive;
                   const identifyBusy = identifyingEndpointId === endpoint.endpoint_id;
                   const promoteBusy = promotingEndpointId === endpoint.endpoint_id;
                   return (
@@ -2336,11 +2345,11 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
                           fontFamily: 'var(--font-display)',
                           fontSize: 12,
                           fontWeight: 600,
-                          color: isMaster ? '#fbbf24' : '#93c5fd',
-                          background: isMaster ? 'rgba(251,191,36,0.12)' : 'rgba(59,130,246,0.12)',
-                          border: `1px solid ${isMaster ? 'rgba(251,191,36,0.24)' : 'rgba(59,130,246,0.24)'}`,
+                          color: !isActive ? 'rgba(255,255,255,0.5)' : isMaster ? '#fbbf24' : '#93c5fd',
+                          background: !isActive ? 'rgba(148,163,184,0.08)' : isMaster ? 'rgba(251,191,36,0.12)' : 'rgba(59,130,246,0.12)',
+                          border: `1px solid ${!isActive ? 'rgba(148,163,184,0.16)' : isMaster ? 'rgba(251,191,36,0.24)' : 'rgba(59,130,246,0.24)'}`,
                         }}>
-                          {isMaster ? 'Master' : 'Slave'}
+                          {roleLabel}
                         </span>
                       </div>
                       <div>
@@ -2354,38 +2363,44 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
                           fontFamily: 'var(--font-display)',
                           fontSize: 12,
                           fontWeight: 600,
-                          color: '#4ade80',
-                          background: 'rgba(34,197,94,0.12)',
-                          border: '1px solid rgba(34,197,94,0.24)',
+                          color: isActive ? '#4ade80' : endpoint.status === 'connected' ? '#fbbf24' : 'rgba(255,255,255,0.45)',
+                          background: isActive ? 'rgba(34,197,94,0.12)' : endpoint.status === 'connected' ? 'rgba(251,191,36,0.1)' : 'rgba(148,163,184,0.08)',
+                          border: `1px solid ${isActive ? 'rgba(34,197,94,0.24)' : endpoint.status === 'connected' ? 'rgba(251,191,36,0.2)' : 'rgba(148,163,184,0.16)'}`,
                         }}>
-                          Connected
+                          {statusLabel}
                         </span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'flex-start', minHeight: 34 }}>
                         {isHovered ? (
-                          <>
-                            <Btn
-                              variant="ghost"
-                              onClick={() => handleIdentifyEndpoint(endpoint.endpoint_id)}
-                              disabled={!!identifyingEndpointId || !!promotingEndpointId}
-                              style={{ padding: '6px 10px', fontSize: 12 }}
-                            >
-                              {identifyBusy ? <><Spinner size={11} /> Identifying…</> : 'IDENTIFY PLAYER'}
-                            </Btn>
-                            {canPromote && (
+                          isActive ? (
+                            <>
                               <Btn
-                                variant="accent"
-                                onClick={() => handleSetMasterEndpoint(endpoint)}
+                                variant="ghost"
+                                onClick={() => handleIdentifyEndpoint(endpoint.endpoint_id)}
                                 disabled={!!identifyingEndpointId || !!promotingEndpointId}
                                 style={{ padding: '6px 10px', fontSize: 12 }}
                               >
-                                {promoteBusy ? <><Spinner size={11} /> Setting…</> : 'SET AS MASTER'}
+                                {identifyBusy ? <><Spinner size={11} /> Identifying…</> : 'IDENTIFY PLAYER'}
                               </Btn>
-                            )}
-                          </>
+                              {canPromote && (
+                                <Btn
+                                  variant="accent"
+                                  onClick={() => handleSetMasterEndpoint(endpoint)}
+                                  disabled={!!identifyingEndpointId || !!promotingEndpointId}
+                                  style={{ padding: '6px 10px', fontSize: 12 }}
+                                >
+                                  {promoteBusy ? <><Spinner size={11} /> Setting…</> : 'SET AS MASTER'}
+                                </Btn>
+                              )}
+                            </>
+                          ) : (
+                            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.35)' }}>
+                              Offline endpoint — no live actions
+                            </div>
+                          )
                         ) : (
                           <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.22)' }}>
-                            {isMaster ? 'Current master endpoint' : 'Hover for actions'}
+                            {isMaster ? 'Current master endpoint' : isActive ? 'Hover for actions' : 'Offline endpoint'}
                           </div>
                         )}
                       </div>
