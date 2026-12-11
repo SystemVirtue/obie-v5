@@ -302,6 +302,28 @@ Deno.serve(async (req)=>{
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
     }
+    if (action === 'reset_active_playlist') {
+      if (!player_id) {
+        return new Response(JSON.stringify({ error: 'player_id is required' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      const { data: resetResult, error: resetError } = await supabase.rpc('reset_player_and_reload_active_playlist', {
+        p_player_id: player_id,
+      });
+      if (resetError) throw resetError;
+
+      return new Response(JSON.stringify({
+        success: true,
+        loaded_count: resetResult?.[0]?.loaded_count || 0,
+        playlist_name: resetResult?.[0]?.playlist_name || null,
+      }), {
+        status: 200,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
     // Handle playlist creation
     if (action === 'create') {
       if (!player_id || !name) {

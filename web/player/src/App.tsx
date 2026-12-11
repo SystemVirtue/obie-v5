@@ -118,6 +118,9 @@ function App() {
   const localAudioContextRef = useRef<AudioContext | null>(null);
   const localAudioSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const localAnalyserRef = useRef<AnalyserNode | null>(null);
+  const localLevelerRef = useRef<DynamicsCompressorNode | null>(null);
+  const localMakeupGainRef = useRef<GainNode | null>(null);
+  const localLimiterRef = useRef<DynamicsCompressorNode | null>(null);
   const localAudioElementRef = useRef<HTMLVideoElement | null>(null);
   const localWaveformRef = useRef<Uint8Array | null>(null);
   const silenceStartedAtRef = useRef<number | null>(null);
@@ -150,7 +153,7 @@ function App() {
         session_id: sessionId,
       });
       if (typeof result?.url !== 'string') {
-        throw new Error(result?.error || 'Player control returned no signed R2 URL');
+        throw new Error(result?.error || result?.reason || 'Player control returned no signed R2 URL');
       }
 
       const signedUrl = new URL(result.url);
@@ -212,7 +215,7 @@ function App() {
   const clampVolume = (volume: number) => Math.max(0, Math.min(100, volume));
 
   const getConfiguredVolume = useCallback(() => {
-    return clampVolume(settings?.volume ?? 100);
+    return clampVolume(settings?.volume ?? 75);
   }, [settings?.volume]);
 
   const getActivePlaybackVolume = useCallback((): number => {
@@ -569,8 +572,14 @@ function App() {
 
   const teardownLocalAudioAnalyser = useCallback(() => {
     localAudioSourceRef.current?.disconnect();
+    localLevelerRef.current?.disconnect();
+    localMakeupGainRef.current?.disconnect();
+    localLimiterRef.current?.disconnect();
     localAnalyserRef.current?.disconnect();
     localAudioSourceRef.current = null;
+    localLevelerRef.current = null;
+    localMakeupGainRef.current = null;
+    localLimiterRef.current = null;
     localAnalyserRef.current = null;
     localAudioElementRef.current = null;
     localWaveformRef.current = null;
@@ -580,41 +589,100 @@ function App() {
     }
   }, []);
 
+  const configureLocalAudioLeveling = useCallback((enabled: boolean) => {
+    const audioContext = localAudioContextRef.current;
+    const leveler = localLevelerRef.current;
+    const makeupGain = localMakeupGainRef.current;
+    const limiter = localLimiterRef.current;
+    if (!audioContext || !leveler || !makeupGain || !limiter) return;
+
+    const setParam = (param: AudioParam, value: number) => {
+      param.cancelScheduledValues(audioContext.currentTime);
+      param.setTargetAtTime(value, audioContext.currentTime, 0.04);
+    };
+
+    setParam(leveler.threshold, enabled ? -24 : 0);
+    setParam(leveler.knee, enabled ? 20 : 0);
+    setParam(leveler.ratio, enabled ? 5 : 1);
+    setParam(leveler.attack, enabled ? 0.008 : 0.003);
+    setParam(leveler.release, enabled ? 0.25 : 0.1);
+    setParam(makeupGain.gain, enabled ? 1.8 : 1);
+    setParam(limiter.threshold, enabled ? -3 : 0);
+    setParam(limiter.knee, 0);
+    setParam(limiter.ratio, enabled ? 20 : 1);
+    setParam(limiter.attack, 0.003);
+    setParam(limiter.release, enabled ? 0.15 : 0.1);
+  }, []);
+
   const ensureLocalAudioAnalyser = useCallback(async () => {
-    if (!settings?.silence_skip_enabled) return false;
+    if (!settings?.silence_skip_enabled && !settings?.auto_level_enabled) return false;
     const video = localVideoRef.current;
     if (!video) return false;
 
     if (localAudioElementRef.current === video && localAnalyserRef.current && localWaveformRef.current) {
       if (localAudioContextRef.current?.state === 'suspended') {
-        await localAudioContextRef.current.resume().catch(() => {});
+        try {
+          await localAudioContextRef.current.resume();
+        } catch (error) {
+          console.warn('[Player] Could not resume the local audio processing context', error);
+        }
       }
+      configureLocalAudioLeveling(!!settings?.auto_level_enabled);
       return true;
     }
 
     teardownLocalAudioAnalyser();
 
     const AudioContextCtor = window.AudioContext || (window as typeof window & { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioContextCtor) return false;
+    if (!AudioContextCtor) {
+      console.warn('[Player] AudioContext is unavailable; local audio processing is disabled');
+      return false;
+    }
 
     const audioContext = new AudioContextCtor();
-    const sourceNode = audioContext.createMediaElementSource(video);
+    let sourceNode: MediaElementAudioSourceNode;
+    try {
+      sourceNode = audioContext.createMediaElementSource(video);
+    } catch (error) {
+      audioContext.close().catch(() => {});
+      console.warn('[Player] Could not create the local audio processing source', error);
+      return false;
+    }
+    const leveler = audioContext.createDynamicsCompressor();
+    const makeupGain = audioContext.createGain();
+    const limiter = audioContext.createDynamicsCompressor();
     const analyser = audioContext.createAnalyser();
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.85;
 
-    sourceNode.connect(analyser);
+    sourceNode.connect(leveler);
+    leveler.connect(makeupGain);
+    makeupGain.connect(limiter);
+    limiter.connect(analyser);
     analyser.connect(audioContext.destination);
 
     localAudioContextRef.current = audioContext;
     localAudioSourceRef.current = sourceNode;
+    localLevelerRef.current = leveler;
+    localMakeupGainRef.current = makeupGain;
+    localLimiterRef.current = limiter;
     localAnalyserRef.current = analyser;
     localAudioElementRef.current = video;
     localWaveformRef.current = new Uint8Array(analyser.fftSize);
 
-    await audioContext.resume().catch(() => {});
+    configureLocalAudioLeveling(!!settings?.auto_level_enabled);
+    try {
+      await audioContext.resume();
+    } catch (error) {
+      console.warn('[Player] Could not resume the local audio processing context', error);
+    }
     return true;
-  }, [settings?.silence_skip_enabled, teardownLocalAudioAnalyser]);
+  }, [
+    configureLocalAudioLeveling,
+    settings?.auto_level_enabled,
+    settings?.silence_skip_enabled,
+    teardownLocalAudioAnalyser,
+  ]);
 
   const logPlayerEvent = useCallback(async (
     eventName: string,
@@ -703,18 +771,13 @@ function App() {
     }
   }, [isSlavePlayer]);
 
-  // Report video ended and trigger queue_next. Skips are master-only; a natural end may
-  // also be reported by a slave so the queue still advances when the designated master is
-  // throttled, suspended, or stalled mid-video. A duplicate report cannot double-advance:
-  // queue_next re-reads player_status.current_media_id under an advisory lock and no-ops
-  // when expected_media_id no longer matches the item it just advanced.
+  // Only the master endpoint may report an end and trigger queue_next. A duplicate report
+  // cannot double-advance: queue_next re-reads player_status.current_media_id under an
+  // advisory lock and no-ops when expected_media_id no longer matches the current item.
   const reportEndedAndNext = useCallback(async (isSkip = false) => {
     if (isSlavePlayer) {
-      if (isSkip) {
-        console.log('[Slave Player] Skipping skip report');
-        return;
-      }
-      console.log('[Slave Player] Reporting natural end as failover');
+      console.log('[Slave Player] Ignoring queue advance request', { isSkip });
+      return;
     }
     if (!endpointIdRef.current || !sessionIdRef.current) {
       console.warn('[Player] Ignoring ended/skip until endpoint/session registration is ready');
@@ -1041,6 +1104,7 @@ function App() {
   const onPlayerReady = useCallback((event: any) => {
     setYouTubeIframePermissions(event?.target);
     console.log('[Player] YouTube player ready - waiting for user to press play');
+    setActivePlaybackVolume(getConfiguredVolume());
     setPlayerReady(true); // Mark player as ready to hide loading overlay
     if (shouldAutoplayCurrentMediaRef.current && playerRef.current?.playVideo) {
       console.log('[Player] Existing playback detected on connect — auto-starting loaded video');
@@ -1054,7 +1118,7 @@ function App() {
     }
     // Don't report status here - let user click play first
     // Reporting 'idle' here causes the backend to think video ended and skip to next
-  }, [setYouTubeIframePermissions]);
+  }, [getConfiguredVolume, setActivePlaybackVolume, setYouTubeIframePermissions]);
 
   const onPlayerStateChange = useCallback((event: any) => {
     // Ignore YouTube events when a Cloudflare/local video is active
@@ -1459,6 +1523,7 @@ function App() {
           await reportPlaybackFailure('r2_signed_url_unavailable', {
             media_item_id: newMediaId,
             playback_source: 'cloudflare',
+            signing_error: (error instanceof Error ? error.message : String(error)).slice(0, 240),
           }).catch(() => {});
           return;
         }
@@ -1643,6 +1708,27 @@ function App() {
   useEffect(() => {
     playerModeRef.current = settings?.player_mode ?? 'iframe';
   }, [settings?.player_mode]);
+  useEffect(() => {
+    setActivePlaybackVolume(getConfiguredVolume());
+  }, [getConfiguredVolume, setActivePlaybackVolume, settings?.volume]);
+  useEffect(() => {
+    configureLocalAudioLeveling(!!settings?.auto_level_enabled);
+    const video = localVideoRef.current;
+    if (
+      video &&
+      !video.paused &&
+      (settings?.auto_level_enabled || settings?.silence_skip_enabled)
+    ) {
+      ensureLocalAudioAnalyser().catch(error => {
+        console.warn('[Player] Could not enable local audio processing', error);
+      });
+    }
+  }, [
+    configureLocalAudioLeveling,
+    ensureLocalAudioAnalyser,
+    settings?.auto_level_enabled,
+    settings?.silence_skip_enabled,
+  ]);
   useEffect(() => { localPlaybackUrlRef.current = localPlaybackUrl; }, [localPlaybackUrl]);
   useEffect(() => {
     resetSilenceTracking(true);
@@ -2384,10 +2470,16 @@ function App() {
         <video
           ref={localVideoRef}
           key={localPlaybackUrl}
+          crossOrigin="anonymous"
           src={localPlaybackUrl}
           autoPlay
           className="absolute inset-0 w-full h-full"
           style={{ objectFit: 'cover', objectPosition: 'center center', background: 'black' }}
+          onLoadedMetadata={(event) => {
+            if (!skipRestorePendingRef.current) {
+              event.currentTarget.volume = getConfiguredVolume() / 100;
+            }
+          }}
           onPlay={async () => {
             const v = localVideoRef.current;
             console.log(`[Player][local-video] ▶ PLAY  src=${redactMediaUrl(localPlaybackUrl)}  duration=${v ? v.duration.toFixed(1) + 's' : '?'}`);
@@ -2397,11 +2489,13 @@ function App() {
               v.volume = 0;
               v.style.opacity = '0';
               restorePlaybackAfterSkip(true);
-            } else if (v && v.volume <= 0.01) {
+            } else if (v) {
               v.volume = getConfiguredVolume() / 100;
               v.style.opacity = '1';
             }
-            await ensureLocalAudioAnalyser();
+            ensureLocalAudioAnalyser().catch(error => {
+              console.warn('[Player] Could not enable local audio processing', error);
+            });
             reportStatus('playing');
           }}
           onTimeUpdate={() => {
@@ -2423,13 +2517,30 @@ function App() {
           }}
           onError={(e) => {
             resetSilenceTracking(true);
-            console.error('[Player][local-video] ✖ ERROR:', e);
-            reportPlaybackFailure('local_or_cloudflare_video_error', {
+            const video = e.currentTarget;
+            const mediaError = video.error;
+            const errorDetails = {
               media_item_id: currentMediaIdRef.current,
               playback_source: status?.source ?? 'local',
+              error_code: mediaError?.code ?? null,
+              error_message: mediaError?.message || null,
+              network_state: video.networkState,
+              ready_state: video.readyState,
               local_url: redactMediaUrl(localPlaybackUrl),
+            };
+            console.error('[Player][local-video] ✖ ERROR:', errorDetails);
+            reportPlaybackFailure('local_or_cloudflare_video_error', {
+              ...errorDetails,
             }).catch(() => {});
             setLocalPlaybackUrl(null);
+
+            if (isSlavePlayer) {
+              console.warn('[Slave Player] Local/Cloudflare media error; not advancing the shared queue', {
+                media_item_id: currentMediaIdRef.current,
+              });
+              return;
+            }
+
             reportEndedAndNext(false);
           }}
           onPause={() => {

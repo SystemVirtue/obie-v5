@@ -132,6 +132,7 @@ export interface PlayerSettings {
   loop: boolean;
   shuffle: boolean;
   volume: number;
+  auto_level_enabled?: boolean;
   freeplay: boolean;
   karaoke_mode?: boolean;
   coin_per_song: number;
@@ -149,6 +150,7 @@ export interface PlayerSettings {
   kiosk_show_virtual_coin_button?: boolean;
   player_mode?: 'iframe' | 'ytm_desktop';
   cloudflare_enabled?: boolean;
+  /** @deprecated R2 origin is configured server-side; retained for older rows/clients. */
   cloudflare_r2_public_url?: string | null;
   silence_skip_enabled?: boolean;
   silence_skip_tail_seconds?: number;
@@ -1038,7 +1040,7 @@ export async function listSlideshowMedia(prefix?: string | null): Promise<Slides
  * Call playlist-manager Edge Function
  */
 export async function callPlaylistManager(params: {
-  action: 'create' | 'update' | 'delete' | 'add_item' | 'remove_item' | 'reorder' | 'scrape' | 'set_active' | 'clear_queue' | 'import_queue' | 'load_playlist' | 'remove_media_globally';
+  action: 'create' | 'update' | 'delete' | 'add_item' | 'remove_item' | 'reorder' | 'scrape' | 'set_active' | 'clear_queue' | 'import_queue' | 'load_playlist' | 'reset_active_playlist' | 'remove_media_globally';
   player_id?: string;
   playlist_id?: string;
   name?: string;
