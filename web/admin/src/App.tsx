@@ -2079,12 +2079,12 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
       <SettingsRow label="Loop Playlist" desc="Restart from beginning when queue ends"><Toggle checked={!!local.loop} onChange={() => handleToggle('loop')} /></SettingsRow>
       <SettingsRow label="SlideShow" desc="Overlay shuffled stills and short clips on top of the now-playing video. Slideshow audio is always muted and music playback is never interrupted."><Toggle checked={!!local.slideshow_enabled} onChange={() => handleToggle('slideshow_enabled' as keyof PlayerSettings)} /></SettingsRow>
       {'karaoke_mode' in local && <SettingsRow label="Karaoke Mode" desc="Enable karaoke UI on kiosk"><Toggle checked={!!local.karaoke_mode} onChange={() => handleToggle('karaoke_mode')} /></SettingsRow>}
-      <SettingsRow label={`Volume: ${local.volume ?? 75}`} desc="Default player volume; saved changes apply to the currently playing track">
+      <SettingsRow label={`Volume: ${local.volume ?? 75}`} desc="Player output level; save to apply to the current track and future playback across Cloudflare, YouTube, and YTM Desktop">
         <input aria-label="Default player volume" type="range" min={0} max={100} value={local.volume ?? 75} onChange={e => set('volume', Number(e.target.value))} style={{ width: 160 }} />
       </SettingsRow>
       <SettingsRow
         label="Auto-Level Playback Volume"
-        desc="Compresses loud peaks and boosts quieter Cloudflare/local videos. YouTube iframe and YTM Desktop audio cannot be processed by this browser."
+        desc="For Cloudflare/local videos, raises quieter RMS levels toward a moderate target (up to 12 dB) and limits peaks; no fixed gain is added. YouTube iframe and YTM Desktop audio bypass this processing."
       >
         <Toggle checked={!!local.auto_level_enabled} onChange={() => handleToggle('auto_level_enabled')} ariaLabel="Auto-Level Playback Volume" />
       </SettingsRow>

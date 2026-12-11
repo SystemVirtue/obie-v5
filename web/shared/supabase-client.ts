@@ -869,10 +869,8 @@ export async function callDownloadVideo(params: {
 /**
  * Call kiosk handler edge function
  *
- * `admin_request` is gated server-side (getAuthenticatedUserId +
- * userOwnsPlayer), so it sends the signed-in admin's session JWT as
- * `Authorization: Bearer <access_token>`. All other actions (init, search,
- * credit, request, check, search_r2, request_r2) remain public/anonymous.
+ * Owner-scoped admin actions use the signed-in admin's session JWT. Kiosk
+ * `search_r2` requests carry their kiosk session id and remain anonymous.
  */
 export async function callKioskHandler(params: {
   session_id?: string;
@@ -904,12 +902,15 @@ export async function callKioskHandler(params: {
       ? { Authorization: `Bearer ${supabaseAnonKey}` }
       : {};
 
-    // Admin-only action: use the signed-in admin's session token instead of the
-    // anon key. `apikey` below stays the anon/publishable key.
-    if (params.action === 'admin_request') {
+    // Owner-scoped actions use the signed-in admin's token. Public kiosk
+    // library searches carry a session_id and continue using kiosk auth.
+    const needsAdminSession =
+      params.action === 'admin_request' ||
+      (params.action === 'search_r2' && !params.session_id);
+    if (needsAdminSession) {
       const { data: { session }, error: sessionError } = await supabase.auth.getSession();
       if (sessionError || !session?.access_token) {
-        throw new Error('Admin session expired - please sign in again');
+        throw new Error('A signed-in session is required for this player action');
       }
       authHeader = { Authorization: `Bearer ${session.access_token}` };
     }

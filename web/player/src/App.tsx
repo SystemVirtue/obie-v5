@@ -125,6 +125,9 @@ function App() {
   const localLimiterRef = useRef<DynamicsCompressorNode | null>(null);
   const localAudioElementRef = useRef<HTMLVideoElement | null>(null);
   const localWaveformRef = useRef<Uint8Array | null>(null);
+  const localRmsWaveformRef = useRef<Float32Array | null>(null);
+  const localAutoLevelRmsRef = useRef<number | null>(null);
+  const localAutoLevelGainTargetRef = useRef(1);
   const silenceStartedAtRef = useRef<number | null>(null);
   const silenceTriggeredForRef = useRef<string | null>(null);
   // Tracks the YouTube ID of the currently-loaded video (legacy reference, kept for potential future use)
@@ -585,6 +588,7 @@ function App() {
 
   const resetSilenceTracking = useCallback((resetTriggered = false) => {
     silenceStartedAtRef.current = null;
+    localAutoLevelRmsRef.current = null;
     if (resetTriggered) silenceTriggeredForRef.current = null;
   }, []);
 
@@ -607,6 +611,9 @@ function App() {
     localAnalyserRef.current = null;
     localAudioElementRef.current = null;
     localWaveformRef.current = null;
+    localRmsWaveformRef.current = null;
+    localAutoLevelRmsRef.current = null;
+    localAutoLevelGainTargetRef.current = 1;
     if (localAudioContextRef.current) {
       localAudioContextRef.current.close().catch(() => {});
       localAudioContextRef.current = null;
@@ -625,25 +632,68 @@ function App() {
       param.setTargetAtTime(value, audioContext.currentTime, 0.04);
     };
 
-    setParam(leveler.threshold, enabled ? -24 : 0);
-    setParam(leveler.knee, enabled ? 20 : 0);
-    setParam(leveler.ratio, enabled ? 5 : 1);
-    setParam(leveler.attack, enabled ? 0.008 : 0.003);
-    setParam(leveler.release, enabled ? 0.25 : 0.1);
-    setParam(makeupGain.gain, enabled ? 1.8 : 1);
+    setParam(leveler.threshold, enabled ? -18 : 0);
+    setParam(leveler.knee, enabled ? 12 : 0);
+    setParam(leveler.ratio, enabled ? 3 : 1);
+    setParam(leveler.attack, enabled ? 0.012 : 0.003);
+    setParam(leveler.release, enabled ? 0.3 : 0.1);
+    setParam(makeupGain.gain, 1);
     setParam(limiter.threshold, enabled ? -3 : 0);
     setParam(limiter.knee, 0);
     setParam(limiter.ratio, enabled ? 20 : 1);
     setParam(limiter.attack, 0.003);
     setParam(limiter.release, enabled ? 0.15 : 0.1);
+    if (!enabled) {
+      localAutoLevelRmsRef.current = null;
+      localAutoLevelGainTargetRef.current = 1;
+    }
   }, []);
+
+  const updateLocalAutoLevelGain = useCallback(() => {
+    if (!settings?.auto_level_enabled) return;
+    const audioContext = localAudioContextRef.current;
+    const analyser = localAnalyserRef.current;
+    const waveform = localRmsWaveformRef.current;
+    const makeupGain = localMakeupGainRef.current;
+    if (!audioContext || audioContext.state !== 'running' || !analyser || !waveform || !makeupGain) return;
+
+    analyser.getFloatTimeDomainData(waveform as any);
+    let sumSquares = 0;
+    for (let i = 0; i < waveform.length; i++) {
+      sumSquares += waveform[i] * waveform[i];
+    }
+    const measuredRms = Math.sqrt(sumSquares / waveform.length);
+
+    const targetRms = 0.1;
+    const noiseFloorRms = 0.003;
+    const maximumGain = 4;
+    const previousRms = localAutoLevelRmsRef.current;
+    const smoothedRms = previousRms === null
+      ? measuredRms
+      : previousRms + (measuredRms - previousRms) * 0.25;
+    localAutoLevelRmsRef.current = smoothedRms;
+
+    const targetGain = smoothedRms < noiseFloorRms
+      ? 1
+      : Math.min(maximumGain, Math.max(1, targetRms / smoothedRms));
+    if (Math.abs(targetGain - localAutoLevelGainTargetRef.current) < 0.05) return;
+
+    localAutoLevelGainTargetRef.current = targetGain;
+    makeupGain.gain.cancelScheduledValues(audioContext.currentTime);
+    makeupGain.gain.setTargetAtTime(targetGain, audioContext.currentTime, 0.6);
+  }, [settings?.auto_level_enabled]);
 
   const ensureLocalAudioAnalyser = useCallback(async () => {
     if (!settings?.silence_skip_enabled && !settings?.auto_level_enabled) return false;
     const video = localVideoRef.current;
     if (!video) return false;
 
-    if (localAudioElementRef.current === video && localAnalyserRef.current && localWaveformRef.current) {
+    if (
+      localAudioElementRef.current === video &&
+      localAnalyserRef.current &&
+      localWaveformRef.current &&
+      localRmsWaveformRef.current
+    ) {
       const audioContext = localAudioContextRef.current;
       if (audioContext?.state === 'suspended') {
         try {
@@ -703,12 +753,13 @@ function App() {
     analyser.fftSize = 2048;
     analyser.smoothingTimeConstant = 0.85;
     volumeGain.gain.value = getConfiguredVolume() / 100;
+    localAutoLevelGainTargetRef.current = 1;
 
     sourceNode.connect(leveler);
-    leveler.connect(makeupGain);
+    leveler.connect(analyser);
+    analyser.connect(makeupGain);
     makeupGain.connect(limiter);
-    limiter.connect(analyser);
-    analyser.connect(volumeGain);
+    limiter.connect(volumeGain);
     volumeGain.connect(audioContext.destination);
 
     localAudioContextRef.current = audioContext;
@@ -721,6 +772,7 @@ function App() {
     localAnalyserRef.current = analyser;
     localAudioElementRef.current = video;
     localWaveformRef.current = new Uint8Array(analyser.fftSize);
+    localRmsWaveformRef.current = new Float32Array(analyser.fftSize);
     video.volume = 1;
 
     configureLocalAudioLeveling(!!settings?.auto_level_enabled);
@@ -2548,6 +2600,7 @@ function App() {
             reportStatus('playing');
           }}
           onTimeUpdate={() => {
+            updateLocalAutoLevelGain();
             evaluateTailSilence();
             const now = Date.now();
             if (now - localVideoLastReportRef.current < 5000) return; // Throttle to every 5s
