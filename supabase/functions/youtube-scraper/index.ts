@@ -2,6 +2,7 @@
 // Fetches metadata from YouTube videos and playlists using YouTube Data API v3
 /// <reference lib="deno.window" />
 import { corsHeaders } from '../_shared/cors.ts';
+import { shouldRotateApiKey } from '../_shared/youtube-api-key-rotation.ts';
 
 // Type definitions
 interface ApiKey {
@@ -98,7 +99,7 @@ function markKeyAsFailed(apiKey: string): void {
   if (index !== -1) {
     failedKeys.add(index);
     if (lastKnownGoodIndex === index) lastKnownGoodIndex = null;
-    console.log(`Marked ${API_KEYS[index].name} as failed/quota exceeded`);
+    console.log(`Marked ${API_KEYS[index].name} as failed`);
   }
 }
 
@@ -111,65 +112,14 @@ function getYouTubeErrorReason(errorData: any): string | null {
   return errorData?.error?.errors?.[0]?.reason || errorData?.error?.status || null;
 }
 
-// Reasons that mean "this key is unusable, try the next one" rather than
-// "the query itself is malformed". Keep this list in sync with the key-audit
-// function so a bad key is never mistaken for a bad request.
-const KEY_FAILURE_REASONS = [
-  'quotaExceeded',
-  'dailyLimitExceeded',
-  'dailyLimitExceededUnreg',
-  'rateLimitExceeded',
-  'userRateLimitExceeded',
-  'ipRefererBlocked',
-  'forbidden',
-  'accessNotConfigured',
-  'youtubeSignupRequired',
-  'keyInvalid',
-  'keyExpired',
-  'API_KEY_INVALID',
-  'API_KEY_EXPIRED',
-  'API_KEY_SERVICE_BLOCKED',
-  'API_KEY_HTTP_REFERRER_BLOCKED',
-  'API_KEY_IP_ADDRESS_BLOCKED',
-  'PERMISSION_DENIED',
-  'SERVICE_DISABLED',
-];
-
-// Google returns HTTP 400 with reason "badRequest" (not "keyInvalid") for a
-// deleted/revoked key: "API key not valid. Please pass a valid API key."
-// That used to fall through as a generic failure, so rotation stopped dead on
-// the first dead key and never reached the healthy ones behind it. Match on the
-// message so dead keys are still detected if Google changes the reason code.
-const KEY_FAILURE_MESSAGE_PATTERNS = [
-  'api key not valid',
-  'api key is invalid',
-  'api key expired',
-  'api key is expired',
-  'not a valid api key',
-  'keyinvalid',
-  'api_key_invalid',
-  'api_key_expired',
-  'are blocked',
-  'has not been used in project',
-  'api key restriction',
-  'service is disabled',
-  'billing',
-];
-
-function shouldRotateApiKey(reason: string | null, message: string | null): boolean {
-  if (reason && KEY_FAILURE_REASONS.includes(reason)) return true;
-  const text = (message || '').toLowerCase();
-  return KEY_FAILURE_MESSAGE_PATTERNS.some((pattern) => text.includes(pattern));
-}
-
 async function handleYouTubeApiError(response: Response, apiKey: string): Promise<void> {
-  if (response.status !== 400 && response.status !== 403) return;
+  if (response.status !== 400 && response.status !== 403 && response.status !== 429) return;
 
   const errorData = await response.clone().json().catch(() => ({}));
   const reason = getYouTubeErrorReason(errorData);
   const message = errorData?.error?.message || `${response.status} ${response.statusText}`;
 
-  if (!shouldRotateApiKey(reason, message)) {
+  if (!shouldRotateApiKey(response.status, reason, message)) {
     // Not a key problem (malformed query etc). Surface Google's real message
     // instead of the opaque "400 Bad Request" statusText so logs are actionable.
     throw new Error(`YouTube API error (${reason || response.status}): ${message}`);
