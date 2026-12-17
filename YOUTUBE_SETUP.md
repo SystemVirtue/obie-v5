@@ -51,7 +51,8 @@ Optional — the [keyless search fallback](#keyless-search-fallback) also reads
 these from the same file:
 
 ```bash
-KEYLESS_INVIDIOUS_INSTANCES=https://inv.example.org,https://inv2.example.org
+# Pick from https://api.invidious.io/instances.json — see "Choosing an instance".
+KEYLESS_INVIDIOUS_INSTANCES=https://yt.chocolatemoo53.com
 KEYLESS_PIPED_INSTANCES=https://piped.example.org
 KEYLESS_YOUTUBE_PROVIDER=invidious
 KEYLESS_YOUTUBE_SECONDARY_PROVIDER=piped
@@ -152,6 +153,39 @@ query/fragment, and private, loopback, link-local and cloud-metadata addresses
 are refused. Requests are server-side with a bounded timeout and are never
 followed across a redirect. Several instances may be listed per provider; the
 first healthy one is preferred and failover moves to the next.
+
+#### Choosing an instance
+
+Use the instance list published in the Invidious documentation,
+<https://docs.invidious.io/instances/>, which is backed by the JSON endpoint
+<https://api.invidious.io/instances.json>. Stick to that list — the docs warn
+that any public instance not on it is considered untrustworthy. Most public
+instances **disable the public JSON API**; the list flags this, so filter for
+entries with `"api": true` and an `https` `uri` before configuring one:
+
+```bash
+curl -sS 'https://api.invidious.io/instances.json?sort_by=type,users' \
+  | python3 -c 'import json,sys; [print(n, i["uri"]) for n,i in json.load(sys.stdin) \
+      if i.get("api") and str(i.get("uri","")).startswith("https")]'
+```
+
+As of the last check only `https://yt.chocolatemoo53.com` advertised a working
+API; the other public instances returned `401 credentials_required` or
+`403 Forbidden` on `/api/v1/search`. The Tor, I2P and Yggdrasil instances in
+the same list are not usable here — they are not reachable over HTTPS, and
+non-HTTPS base URLs are rejected by the configuration loader.
+
+Two traps are worth knowing when you test a candidate by hand:
+
+- **Verify with a real search, not just `/api/v1/stats`.** Several instances
+  answer the stats endpoint but reject `/api/v1/search`, so a passing health
+  probe does not prove searches will work. The admin `keyless_search_fallback`
+  check probes the same liveness endpoints and is subject to the same caveat.
+- **`curl`'s default User-Agent is widely blocked.** Testing with
+  `curl … "https://<instance>/api/v1/search?q=test&type=video"` returns `403`
+  even on instances that work. The Edge Runtime's own `Deno/*` User-Agent is
+  accepted, so test with `-A ''` or a descriptive agent before concluding an
+  instance is broken.
 
 ### Admin visibility
 
