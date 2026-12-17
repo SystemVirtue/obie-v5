@@ -2910,7 +2910,7 @@ function App() {
           <div className="text-center" role="status" aria-label="Loading media">
             <div aria-hidden="true" className="inline-block w-16 h-16 border-4 border-blue-500 border-t-transparent rounded-full animate-spin mb-4"></div>
             <img
-              src="/Obie_neon_no_BG.png"
+              src="/Obie_neon_loading.png"
               alt=""
               aria-hidden="true"
               className="mx-auto h-auto object-contain"
