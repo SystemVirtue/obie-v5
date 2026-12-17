@@ -206,9 +206,9 @@ function Spinner({ size = 20 }: { size?: number }) {
   );
 }
 
-function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
+function Toggle({ checked, onChange, disabled, ariaLabel }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; ariaLabel?: string }) {
   return (
-    <button role="switch" aria-checked={checked} disabled={disabled} onClick={() => onChange(!checked)}
+    <button role="switch" aria-checked={checked} aria-label={ariaLabel} disabled={disabled} onClick={() => onChange(!checked)}
       style={{
         width: 44, height: 24, borderRadius: 999, flexShrink: 0,
         background: checked ? 'var(--accent)' : 'rgba(255,255,255,0.12)', transition: 'background 0.2s',
@@ -794,7 +794,11 @@ function SearchPanel() {
     setPlaylistPickerFor(null);
     try {
       const [ytSettled, r2Settled] = await Promise.allSettled([
-        callKioskHandler({ action: 'search', query: trimmed }) as Promise<{ videos?: AdminSearchResult[] }>,
+        callKioskHandler({
+          action: 'search',
+          query: trimmed,
+          player_id: PLAYER_ID,
+        }) as Promise<{ videos?: AdminSearchResult[] }>,
         callKioskHandler({
           action: 'search_r2',
           query: trimmed,
@@ -1679,6 +1683,8 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
   const [creditsLoading, setCreditsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [resettingPlayerQueue, setResettingPlayerQueue] = useState(false);
+  const [playerQueueResetResult, setPlayerQueueResetResult] = useState<{ text: string; ok: boolean } | null>(null);
   const [resettingPriority, setResettingPriority] = useState(false);
   const [priorityResetDone, setPriorityResetDone] = useState(false);
   const [hoveredEndpointId, setHoveredEndpointId] = useState<string | null>(null);
@@ -1755,6 +1761,7 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
     shuffle: local.shuffle,
     loop: local.loop,
     volume: local.volume,
+    auto_level_enabled: local.auto_level_enabled ?? false,
     karaoke_mode: local.karaoke_mode,
     player_mode: local.player_mode,
     silence_skip_enabled: local.silence_skip_enabled ?? false,
@@ -1775,7 +1782,6 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
     priority_queue_limit: local.priority_queue_limit,
     local_media_path: (local as any).local_media_path ?? null,
     cloudflare_enabled: local.cloudflare_enabled ?? false,
-    cloudflare_r2_public_url: local.cloudflare_r2_public_url ?? null,
   } as Partial<PlayerSettings>) : Promise.resolve();
   const handleSaveBranding = () => local ? saveFields({ branding: local.branding }) : Promise.resolve();
 
@@ -1785,7 +1791,8 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
     set(field, newVal);
     try {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await (supabase as any).from('player_settings').update({ [field]: newVal }).eq('player_id', PLAYER_ID);
+      const { error } = await (supabase as any).from('player_settings').update({ [field]: newVal }).eq('player_id', PLAYER_ID);
+      if (error) throw error;
     } catch (e) { console.error(e); set(field, !newVal); }
   };
 
@@ -1931,6 +1938,34 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
     finally { setResettingPriority(false); }
   };
 
+  const handleResetPlayerQueue = async () => {
+    if (resettingPlayerQueue) return;
+    if (!window.confirm('Stop playback, clear the now-playing item and queue, reload the active playlist, and start playback?')) return;
+
+    setResettingPlayerQueue(true);
+    setPlayerQueueResetResult(null);
+    try {
+      const result = await callPlaylistManager({
+        action: 'reset_active_playlist',
+        player_id: PLAYER_ID,
+      });
+      if (result?.success !== true || !Number.isInteger(result.loaded_count) || result.loaded_count < 1) {
+        throw new Error('Reset completed without loading a playable track');
+      }
+      setPlayerQueueResetResult({
+        text: `Playback reset. ${result.loaded_count} tracks loaded from ${result.playlist_name || 'the active playlist'}.`,
+        ok: true,
+      });
+    } catch (e) {
+      setPlayerQueueResetResult({
+        text: e instanceof Error ? e.message : 'Failed to reset player and queue',
+        ok: false,
+      });
+    } finally {
+      setResettingPlayerQueue(false);
+    }
+  };
+
   const handleScanLocalMedia = async () => {
     if (!('showDirectoryPicker' in window)) {
       setLocalMediaScanResult({ count: -1, path: 'Browser does not support directory picker' });
@@ -2042,14 +2077,26 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
         if (a.role !== b.role) return a.role === 'master' ? -1 : 1;
         return new Date(b.last_seen || b.connected_at).getTime() - new Date(a.last_seen || a.connected_at).getTime();
       });
+    const offlineEndpointCount = connectedEndpoints.filter(endpoint => !endpointIsActive(endpoint)).length;
+    const recentOfflineEndpoints = [...connectedEndpoints]
+      .filter(endpoint => !endpointIsActive(endpoint))
+      .sort((a, b) => new Date(b.last_seen || b.connected_at).getTime() - new Date(a.last_seen || a.connected_at).getTime())
+      .slice(0, 5);
+    const displayedEndpoints = [...activeEndpoints, ...recentOfflineEndpoints];
 
     const leftContent = <>
       <SettingsRow label="Shuffle Playlist when loaded" desc="Randomly reorder Up Next when a new playlist is loaded (Now Playing is never moved)"><Toggle checked={!!local.shuffle} onChange={() => handleToggle('shuffle')} /></SettingsRow>
       <SettingsRow label="Loop Playlist" desc="Restart from beginning when queue ends"><Toggle checked={!!local.loop} onChange={() => handleToggle('loop')} /></SettingsRow>
       <SettingsRow label="SlideShow" desc="Overlay shuffled stills and short clips on top of the now-playing video. Slideshow audio is always muted and music playback is never interrupted."><Toggle checked={!!local.slideshow_enabled} onChange={() => handleToggle('slideshow_enabled' as keyof PlayerSettings)} /></SettingsRow>
       {'karaoke_mode' in local && <SettingsRow label="Karaoke Mode" desc="Enable karaoke UI on kiosk"><Toggle checked={!!local.karaoke_mode} onChange={() => handleToggle('karaoke_mode')} /></SettingsRow>}
-      <SettingsRow label={`Volume: ${local.volume ?? 75}`} desc="Default player volume">
-        <input type="range" min={0} max={100} value={local.volume ?? 75} onChange={e => set('volume', Number(e.target.value))} style={{ width: 160 }} />
+      <SettingsRow label={`Volume: ${local.volume ?? 75}`} desc="Player output level; save to apply to the current track and future playback across Cloudflare, YouTube, and YTM Desktop">
+        <input aria-label="Default player volume" type="range" min={0} max={100} value={local.volume ?? 75} onChange={e => set('volume', Number(e.target.value))} style={{ width: 160 }} />
+      </SettingsRow>
+      <SettingsRow
+        label="Auto-Level Playback Volume"
+        desc="For Cloudflare/local videos, raises quieter RMS levels toward a moderate target (up to 12 dB) and limits peaks; no fixed gain is added. YouTube iframe and YTM Desktop audio bypass this processing."
+      >
+        <Toggle checked={!!local.auto_level_enabled} onChange={() => handleToggle('auto_level_enabled')} ariaLabel="Auto-Level Playback Volume" />
       </SettingsRow>
       {'player_mode' in local && (
         <SettingsRow label="Player Mode" desc="iFrame embeds YouTube directly; ytm_desktop routes playback through YTM Desktop Companion (localhost:9863)">
@@ -2204,6 +2251,29 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
           {resettingPriority ? <><Spinner size={12} /> Resetting…</> : priorityResetDone ? '✓ Priority Reset' : '🔄 Reset Priority Player'}
         </Btn>
       </div>
+      <div style={{ marginTop: 18, padding: 18, borderRadius: 14, background: 'rgba(255,255,255,0.025)', border: '1px solid var(--border)' }}>
+        <div style={{ fontFamily: 'var(--font-display)', fontSize: 15, fontWeight: 600, color: '#fff', marginBottom: 6 }}>Playback Recovery</div>
+        <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.42)', marginBottom: 12, lineHeight: 1.6 }}>
+          Stops current playback, clears the now-playing item and queue, reloads the active playlist using current shuffle settings, and starts playback.
+        </div>
+        <Btn variant="danger" onClick={handleResetPlayerQueue} disabled={resettingPlayerQueue}>
+          {resettingPlayerQueue ? <><Spinner size={12} /> Resetting…</> : 'Reset Player / Queue'}
+        </Btn>
+        {playerQueueResetResult && (
+          <div
+            role={playerQueueResetResult.ok ? 'status' : 'alert'}
+            style={{
+              marginTop: 10,
+              fontFamily: 'var(--font-mono)',
+              fontSize: 11,
+              color: playerQueueResetResult.ok ? '#4ade80' : '#f87171',
+              lineHeight: 1.5,
+            }}
+          >
+            {playerQueueResetResult.text}
+          </div>
+        )}
+      </div>
       <div style={{ marginTop: 20 }}><SaveBtn onSave={handleSavePlayback} loading={saving} /></div>
     </>;
 
@@ -2218,13 +2288,13 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
             <div style={{ minWidth: 0, padding: 18, borderRadius: 14, background: 'rgba(255,255,255,0.025)', border: '1px solid var(--border)' }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
                 <div>
-                  <div style={{ fontFamily: 'var(--font-display)', fontSize: 16, fontWeight: 600, color: '#fff' }}>Connected Players</div>
+                  <div style={{ fontFamily: 'var(--font-display)', fontSize: 16, fontWeight: 600, color: '#fff' }}>Player Endpoints</div>
                   <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.35)', marginTop: 4 }}>
-                    Realtime endpoint roster. Hover a row to identify or promote a live player.
+                    Live endpoints and the five most recently seen offline endpoints. Hover a live row to identify or promote it.
                   </div>
                 </div>
                 <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.45)' }}>
-                  {activeEndpoints.length} connected
+                  {activeEndpoints.length} connected · {offlineEndpointCount} offline
                 </div>
               </div>
               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(180px, 1.1fr) 120px 120px minmax(190px, 1fr)', gap: 12, padding: '0 0 10px', borderBottom: '1px solid rgba(255,255,255,0.06)' }}>
@@ -2233,14 +2303,17 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
                 ))}
               </div>
               <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {activeEndpoints.length === 0 ? (
+                {displayedEndpoints.length === 0 ? (
                   <div style={{ padding: '18px 14px', borderRadius: 12, border: '1px dashed rgba(255,255,255,0.1)', color: 'rgba(255,255,255,0.45)', fontFamily: 'var(--font-mono)', fontSize: 11 }}>
-                    No connected player endpoints detected.
+                    No player endpoints recorded yet.
                   </div>
-                ) : activeEndpoints.map(endpoint => {
+                ) : displayedEndpoints.map(endpoint => {
                   const isHovered = hoveredEndpointId === endpoint.endpoint_id;
-                  const isMaster = endpoint.role === 'master';
-                  const canPromote = endpoint.role === 'slave' && endpointIsActive(endpoint);
+                  const isActive = endpointIsActive(endpoint);
+                  const isMaster = endpoint.role === 'master' && isActive;
+                  const roleLabel = endpoint.role === 'master' && !isActive ? 'Former master' : endpoint.role === 'master' ? 'Master' : 'Slave';
+                  const statusLabel = isActive ? 'Connected' : endpoint.status === 'connected' ? 'Stale' : 'Disconnected';
+                  const canPromote = endpoint.role === 'slave' && isActive;
                   const identifyBusy = identifyingEndpointId === endpoint.endpoint_id;
                   const promoteBusy = promotingEndpointId === endpoint.endpoint_id;
                   return (
@@ -2276,11 +2349,11 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
                           fontFamily: 'var(--font-display)',
                           fontSize: 12,
                           fontWeight: 600,
-                          color: isMaster ? '#fbbf24' : '#93c5fd',
-                          background: isMaster ? 'rgba(251,191,36,0.12)' : 'rgba(59,130,246,0.12)',
-                          border: `1px solid ${isMaster ? 'rgba(251,191,36,0.24)' : 'rgba(59,130,246,0.24)'}`,
+                          color: !isActive ? 'rgba(255,255,255,0.5)' : isMaster ? '#fbbf24' : '#93c5fd',
+                          background: !isActive ? 'rgba(148,163,184,0.08)' : isMaster ? 'rgba(251,191,36,0.12)' : 'rgba(59,130,246,0.12)',
+                          border: `1px solid ${!isActive ? 'rgba(148,163,184,0.16)' : isMaster ? 'rgba(251,191,36,0.24)' : 'rgba(59,130,246,0.24)'}`,
                         }}>
-                          {isMaster ? 'Master' : 'Slave'}
+                          {roleLabel}
                         </span>
                       </div>
                       <div>
@@ -2294,38 +2367,44 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
                           fontFamily: 'var(--font-display)',
                           fontSize: 12,
                           fontWeight: 600,
-                          color: '#4ade80',
-                          background: 'rgba(34,197,94,0.12)',
-                          border: '1px solid rgba(34,197,94,0.24)',
+                          color: isActive ? '#4ade80' : endpoint.status === 'connected' ? '#fbbf24' : 'rgba(255,255,255,0.45)',
+                          background: isActive ? 'rgba(34,197,94,0.12)' : endpoint.status === 'connected' ? 'rgba(251,191,36,0.1)' : 'rgba(148,163,184,0.08)',
+                          border: `1px solid ${isActive ? 'rgba(34,197,94,0.24)' : endpoint.status === 'connected' ? 'rgba(251,191,36,0.2)' : 'rgba(148,163,184,0.16)'}`,
                         }}>
-                          Connected
+                          {statusLabel}
                         </span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 8, justifyContent: 'flex-start', minHeight: 34 }}>
                         {isHovered ? (
-                          <>
-                            <Btn
-                              variant="ghost"
-                              onClick={() => handleIdentifyEndpoint(endpoint.endpoint_id)}
-                              disabled={!!identifyingEndpointId || !!promotingEndpointId}
-                              style={{ padding: '6px 10px', fontSize: 12 }}
-                            >
-                              {identifyBusy ? <><Spinner size={11} /> Identifying…</> : 'IDENTIFY PLAYER'}
-                            </Btn>
-                            {canPromote && (
+                          isActive ? (
+                            <>
                               <Btn
-                                variant="accent"
-                                onClick={() => handleSetMasterEndpoint(endpoint)}
+                                variant="ghost"
+                                onClick={() => handleIdentifyEndpoint(endpoint.endpoint_id)}
                                 disabled={!!identifyingEndpointId || !!promotingEndpointId}
                                 style={{ padding: '6px 10px', fontSize: 12 }}
                               >
-                                {promoteBusy ? <><Spinner size={11} /> Setting…</> : 'SET AS MASTER'}
+                                {identifyBusy ? <><Spinner size={11} /> Identifying…</> : 'IDENTIFY PLAYER'}
                               </Btn>
-                            )}
-                          </>
+                              {canPromote && (
+                                <Btn
+                                  variant="accent"
+                                  onClick={() => handleSetMasterEndpoint(endpoint)}
+                                  disabled={!!identifyingEndpointId || !!promotingEndpointId}
+                                  style={{ padding: '6px 10px', fontSize: 12 }}
+                                >
+                                  {promoteBusy ? <><Spinner size={11} /> Setting…</> : 'SET AS MASTER'}
+                                </Btn>
+                              )}
+                            </>
+                          ) : (
+                            <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.35)' }}>
+                              Offline endpoint — no live actions
+                            </div>
+                          )
                         ) : (
                           <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.22)' }}>
-                            {isMaster ? 'Current master endpoint' : 'Hover for actions'}
+                            {isMaster ? 'Current master endpoint' : isActive ? 'Hover for actions' : 'Offline endpoint'}
                           </div>
                         )}
                       </div>
@@ -2413,8 +2492,16 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
             </SettingsRow>
           )}
           {'cloudflare_enabled' in local && (
-            <SettingsRow label="Cloudflare R2 Search" desc="Include Cloudflare library results in kiosk and admin search">
+            <SettingsRow label="Cloudflare R2 Search" desc="Include Cloudflare library results in kiosk and admin search. Playback URLs and signing are managed by the protected Worker.">
               <Toggle checked={!!local.cloudflare_enabled} onChange={() => handleToggle('cloudflare_enabled' as keyof PlayerSettings)} />
+            </SettingsRow>
+          )}
+          {/* Applies immediately via handleToggle, like the other live switches.
+              Only rendered once the column exists, so an admin UI deployed ahead
+              of the migration cannot offer a toggle that would silently fail. */}
+          {'keyless_search_enabled' in local && (
+            <SettingsRow label="Keyless YouTube Searching" desc="Enable alternative YouTube search when YouTube Data API keys are exhausted.">
+              <Toggle checked={!!local.keyless_search_enabled} onChange={() => handleToggle('keyless_search_enabled' as keyof PlayerSettings)} />
             </SettingsRow>
           )}
           <div style={{ marginTop: 20 }}><SaveBtn onSave={handleSaveKiosk} loading={saving} /></div>
@@ -2457,22 +2544,6 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
                   </button>
                 </div>
               )}
-            </div>
-          )}
-
-          {local.cloudflare_enabled && (
-            <div style={{ marginTop: 16, padding: 18, borderRadius: 14, background: 'rgba(255,255,255,0.025)', border: '1px solid var(--border)' }}>
-              <div style={{ fontFamily: 'var(--font-display)', fontSize: 15, fontWeight: 600, color: '#fff', marginBottom: 10 }}>Cloudflare R2</div>
-              <div style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'rgba(255,255,255,0.35)', marginBottom: 12 }}>
-                Public base URL used for bucket playback and thumbnails.
-              </div>
-              <input
-                type="text"
-                placeholder="https://pub-...r2.dev"
-                value={local.cloudflare_r2_public_url ?? ''}
-                onChange={e => set('cloudflare_r2_public_url', e.target.value)}
-                style={{ width: '100%', padding: '9px 12px', borderRadius: 9, background: '#111', border: '1px solid rgba(255,255,255,0.12)', color: '#fff', fontFamily: 'var(--font-mono)', fontSize: 12, outline: 'none' }}
-              />
             </div>
           )}
 
@@ -3030,7 +3101,7 @@ function SystemHealthPanel() {
           <div style={{ flex: 1 }}>
             <div style={{ fontFamily: 'var(--font-display)', color: '#fff', fontSize: 16, fontWeight: 700 }}>Production Canary</div>
             <div style={{ fontFamily: 'var(--font-mono)', color: 'rgba(255,255,255,0.5)', fontSize: 11, marginTop: 2 }}>
-              Environment, Supabase database, player endpoint, catalog, log, and YouTube key checks.
+              Environment, Supabase database, player endpoint, catalog, log, YouTube key, and keyless fallback checks.
             </div>
           </div>
         </div>

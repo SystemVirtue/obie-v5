@@ -124,3 +124,20 @@ test('settings-07: Logs view renders', async ({ page, consoleLogs, isLoggedIn })
   const errors = consoleLogs.filter(l => l.type === 'error' && !l.text.includes('Auth session missing'));
   expect(errors.length, errors.map(e => e.text).join(', ')).toBe(0);
 });
+
+test('settings-08: Kiosk view exposes the Keyless YouTube Searching toggle', async ({ page, consoleLogs, isLoggedIn }) => {
+  if (!isLoggedIn) { test.skip(true, 'No auth'); return; }
+  await goToSettings(page, 'Kiosk');
+
+  // The keyless fallback is off by default and is only controllable here, so the
+  // Kiosk view must render its toggle. Existing fallback behaviour when it is
+  // off is covered by the Deno unit suite.
+  const label = page.getByText('Keyless YouTube Searching');
+  await expect(label).toBeVisible({ timeout: 10_000 });
+
+  const description = page.getByText(/Enable alternative YouTube search when YouTube Data API keys are exhausted/i);
+  await expect(description).toBeVisible();
+
+  const errors = consoleLogs.filter(l => l.type === 'error' && !l.text.includes('Auth session missing'));
+  expect(errors.length, errors.map(e => e.text).join(', ')).toBe(0);
+});

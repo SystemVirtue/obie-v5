@@ -132,6 +132,7 @@ export interface PlayerSettings {
   loop: boolean;
   shuffle: boolean;
   volume: number;
+  auto_level_enabled?: boolean;
   freeplay: boolean;
   karaoke_mode?: boolean;
   coin_per_song: number;
@@ -149,6 +150,14 @@ export interface PlayerSettings {
   kiosk_show_virtual_coin_button?: boolean;
   player_mode?: 'iframe' | 'ytm_desktop';
   cloudflare_enabled?: boolean;
+  /**
+   * When true, kiosk and guest search fall back to a configured keyless
+   * provider (Invidious/Piped) if every YouTube Data API v3 key is
+   * quota-exhausted. Requires a keyless instance to be configured in Edge
+   * Function secrets. Defaults to false, i.e. the pre-feature behaviour.
+   */
+  keyless_search_enabled?: boolean;
+  /** @deprecated R2 origin is configured server-side; retained for older rows/clients. */
   cloudflare_r2_public_url?: string | null;
   silence_skip_enabled?: boolean;
   silence_skip_tail_seconds?: number;
@@ -867,10 +876,8 @@ export async function callDownloadVideo(params: {
 /**
  * Call kiosk handler edge function
  *
- * `admin_request` is gated server-side (getAuthenticatedUserId +
- * userOwnsPlayer), so it sends the signed-in admin's session JWT as
- * `Authorization: Bearer <access_token>`. All other actions (init, search,
- * credit, request, check, search_r2, request_r2) remain public/anonymous.
+ * Owner-scoped admin actions use the signed-in admin's session JWT. Kiosk
+ * `search_r2` requests carry their kiosk session id and remain anonymous.
  */
 export async function callKioskHandler(params: {
   session_id?: string;
@@ -902,12 +909,15 @@ export async function callKioskHandler(params: {
       ? { Authorization: `Bearer ${supabaseAnonKey}` }
       : {};
 
-    // Admin-only action: use the signed-in admin's session token instead of the
-    // anon key. `apikey` below stays the anon/publishable key.
-    if (params.action === 'admin_request') {
+    // Owner-scoped actions use the signed-in admin's token. Public kiosk
+    // library searches carry a session_id and continue using kiosk auth.
+    const needsAdminSession =
+      params.action === 'admin_request' ||
+      (params.action === 'search_r2' && !params.session_id);
+    if (needsAdminSession) {
       const { data: { session }, error: sessionError } = await supabase.auth.getSession();
       if (sessionError || !session?.access_token) {
-        throw new Error('Admin session expired - please sign in again');
+        throw new Error('A signed-in session is required for this player action');
       }
       authHeader = { Authorization: `Bearer ${session.access_token}` };
     }
@@ -1038,7 +1048,7 @@ export async function listSlideshowMedia(prefix?: string | null): Promise<Slides
  * Call playlist-manager Edge Function
  */
 export async function callPlaylistManager(params: {
-  action: 'create' | 'update' | 'delete' | 'add_item' | 'remove_item' | 'reorder' | 'scrape' | 'set_active' | 'clear_queue' | 'import_queue' | 'load_playlist' | 'remove_media_globally';
+  action: 'create' | 'update' | 'delete' | 'add_item' | 'remove_item' | 'reorder' | 'scrape' | 'set_active' | 'clear_queue' | 'import_queue' | 'load_playlist' | 'reset_active_playlist' | 'remove_media_globally';
   player_id?: string;
   playlist_id?: string;
   name?: string;
