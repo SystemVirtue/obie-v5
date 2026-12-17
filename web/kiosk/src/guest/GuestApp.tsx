@@ -34,7 +34,7 @@ import { ConfirmRequestSheet } from './components/ConfirmRequestSheet';
 import { ModeRadio } from './components/ModeRadio';
 import { MyRequestsPanel } from './components/MyRequestsPanel';
 import { NamePrompt } from './components/NamePrompt';
-import { QueueStrip } from './components/QueueStrip';
+import { QueueStrip, nowPlayingFrom } from './components/QueueStrip';
 import { ResultRow } from './components/ResultRow';
 import { SearchInput } from './components/SearchInput';
 import { Toast } from './components/Toast';
@@ -73,6 +73,9 @@ export function GuestApp() {
   const [results, setResults] = useState<GuestSearchResult[]>([]);
   const [searching, setSearching] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
+  // Which provider answered the last search; anything other than 'youtube'
+  // means the venue's keyless fallback served it.
+  const [searchProvider, setSearchProvider] = useState('youtube');
 
   const [pendingId, setPendingId] = useState<string | null>(null);
   // The song awaiting confirmation. EDIT THREE: nothing is posted until the
@@ -283,6 +286,7 @@ export function GuestApp() {
       searchGeneration.current += 1;
       setResults([]);
       setHasSearched(false);
+      setSearchProvider('youtube');
       setSearching(false);
       return;
     }
@@ -293,14 +297,16 @@ export function GuestApp() {
     const handle = window.setTimeout(() => {
       void (async () => {
         try {
-          const { results: found, modes: nextModes, mode: ranMode } = await searchMedia(
-            session.token,
-            trimmed,
-            { mode }
-          );
+          const {
+            results: found,
+            modes: nextModes,
+            mode: ranMode,
+            provider,
+          } = await searchMedia(session.token, trimmed, { mode });
           if (searchGeneration.current !== generation) return;
           setResults(found);
           setHasSearched(true);
+          setSearchProvider(provider);
           // The venue can change a switch mid-session, so adopt whatever the
           // server reports and let the selector follow it.
           applyModes(nextModes);
@@ -309,6 +315,7 @@ export function GuestApp() {
           if (searchGeneration.current !== generation) return;
           setResults([]);
           setHasSearched(false);
+          setSearchProvider('youtube');
           if (error instanceof GuestError && error.code === 'session_expired') {
             void refreshStatus(session.token);
             return;
@@ -543,43 +550,43 @@ export function GuestApp() {
   const canAdd = !stagedFull && pendingId === null;
   const belowMin = query.trim().length > 0 && query.trim().length < MIN_QUERY_LENGTH;
   const minutesLeft = Math.max(0, Math.ceil(msLeft / 60_000));
+  const nowPlaying = nowPlayingFrom(queue);
 
   return (
     <Shell>
-      <header className="flex items-center justify-between px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
-        <div className="min-w-0">
+      <header className="flex items-start justify-between gap-3 px-4 pb-3 pt-[max(0.75rem,env(safe-area-inset-top))]">
+        <div className="min-w-0 shrink-0">
           <VenueMark />
           <h1 className="text-[17px] font-bold leading-tight text-white">Request a song</h1>
           <p className="text-[12px] leading-tight text-white/40">
             {minutesLeft > 0 ? `${minutesLeft} min left` : 'Session ending'}
           </p>
         </div>
+
+        {nowPlaying && (
+          <div className="min-w-0 flex-1 text-right">
+            <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-amber-300">
+              Now playing
+            </p>
+            <p className="line-clamp-2 text-[17px] font-bold leading-tight text-white sm:text-[19px]">
+              {nowPlaying.title || 'Unknown'}
+            </p>
+            {nowPlaying.artist && (
+              <p className="truncate text-[12px] leading-tight text-white/55 sm:text-[14px]">
+                {nowPlaying.artist}
+              </p>
+            )}
+          </div>
+        )}
       </header>
+
+      <div className="px-4 pb-2.5">
+        <ModeRadio value={mode} modes={modes} onChange={setMode} />
+      </div>
 
       <div className="px-4">
         <SearchInput ref={inputRef} value={query} onChange={setQuery} />
       </div>
-
-      <div className="px-4 pt-2.5">
-        <ModeRadio value={mode} modes={modes} onChange={setMode} />
-      </div>
-
-      {queue.length > 0 && (
-        <div className="px-4 pt-3">
-          <QueueStrip queue={queue} />
-        </div>
-      )}
-
-      {staged.length > 0 && (
-        <div className="px-4 pt-3">
-          <MyRequestsPanel
-            active={active}
-            staged={staged}
-            cancellingId={cancellingId}
-            onCancel={handleCancelStaged}
-          />
-        </div>
-      )}
 
       <div
         className="mt-3 flex-1 overflow-y-auto overscroll-contain px-4"
@@ -607,6 +614,12 @@ export function GuestApp() {
           </p>
         )}
 
+        {results.length > 0 && searchProvider !== 'youtube' && (
+          <p className="mb-2 text-[11px] font-medium uppercase tracking-wide text-amber-200/70">
+            Alternative search active
+          </p>
+        )}
+
         {results.length > 0 && (
           <ul className="space-y-2">
             {results.map((result) => (
@@ -621,6 +634,17 @@ export function GuestApp() {
           </ul>
         )}
       </div>
+
+      {(active !== null || staged.length > 0) && (
+        <div className="px-4 pt-3">
+          <MyRequestsPanel
+            active={active}
+            staged={staged}
+            cancellingId={cancellingId}
+            onCancel={handleCancelStaged}
+          />
+        </div>
+      )}
 
       <ConfirmRequestSheet
         result={confirming}
@@ -656,12 +680,19 @@ export function GuestApp() {
           </div>
         )}
         {active ? (
-          <ActiveRequestBar
-            active={active}
-            count={activeCount}
-            maxActive={maxActive}
-            stagedCount={staged.length}
-          />
+          <>
+            {queue.length > 0 && (
+              <div className="px-4 pb-2">
+                <QueueStrip queue={queue} />
+              </div>
+            )}
+            <ActiveRequestBar
+              active={active}
+              count={activeCount}
+              maxActive={maxActive}
+              stagedCount={staged.length}
+            />
+          </>
         ) : (
           <div className="pb-[max(0.75rem,env(safe-area-inset-bottom))]" />
         )}

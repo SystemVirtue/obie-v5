@@ -3,6 +3,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { getAuthenticatedUserId, userOwnsPlayer } from '../_shared/authorization.ts';
 import { corsHeaders } from '../_shared/cors.ts';
+import { resolveKeylessAllowed } from '../_shared/keyless-setting.ts';
 import { createSignedR2Url, getR2ObjectKeyFromUrl, R2_URL_TTL } from '../_shared/r2-signing.ts';
 
 const DEFAULT_PLAYER_ID = '00000000-0000-0000-0000-000000000001';
@@ -409,6 +410,10 @@ Deno.serve(async (req)=>{
     if (action === 'search') {
       const query = body.query || '';
       try {
+        // The venue's keyless setting is resolved server-side and forwarded, so
+        // the scraper can fall back to a keyless provider when every API key is
+        // quota-exhausted. The client never learns the setting or the instances.
+        const keylessAllowed = await resolveKeylessAllowed(supabase, body.player_id);
         // Forward search to youtube-scraper using service role key so yt-dlp or API can be used server-side
         const scraperResp = await fetch(`${Deno.env.get('SUPABASE_URL')}/functions/v1/youtube-scraper`, {
           method: 'POST',
@@ -418,11 +423,13 @@ Deno.serve(async (req)=>{
           },
           body: JSON.stringify({
             query,
-            type: 'search'
+            type: 'search',
+            keyless_allowed: keylessAllowed
           })
         });
         const payload = await scraperResp.text();
-        // Pass through status and body
+        // Pass through status and body (including `provider`, when the keyless
+        // fallback served the search).
         return new Response(payload, {
           status: scraperResp.status,
           headers: {
