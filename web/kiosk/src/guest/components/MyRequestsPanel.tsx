@@ -29,11 +29,11 @@ export function MyRequestsPanel({
   return (
     <section
       aria-labelledby="my-requests-title"
-      className="rounded-2xl border border-white/12 bg-white/[0.04] px-3.5 py-3"
+      className="rounded-2xl border-2 border-amber-400/35 bg-white/[0.06] px-3.5 py-3"
     >
       <h2
         id="my-requests-title"
-        className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/45"
+        className="text-[13px] font-bold uppercase tracking-[0.18em] text-amber-200/80"
       >
         My Requests
       </h2>
@@ -43,6 +43,11 @@ export function MyRequestsPanel({
           <li className="flex items-center gap-2.5">
             <QueueBadge position={active.position} />
             <div className="min-w-0 flex-1">
+              {active.position === 1 && (
+                <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-amber-300">
+                  Up next
+                </p>
+              )}
               <p className="truncate text-[14px] font-semibold leading-snug text-white">
                 {active.title}
               </p>
@@ -105,13 +110,24 @@ export function MyRequestsPanel({
   );
 }
 
-/** The `#N` chip. Position is 0-based from the server; guests count from 1. */
+/** The `#N` chip. `queue.position` is already the count of songs ahead. */
 function QueueBadge({ position }: { position: number | null }) {
   const label =
-    typeof position === 'number' && position >= 0 ? `#${position + 1}` : 'In queue';
+    typeof position !== 'number' || position < 0
+      ? 'In queue'
+      : position === 0
+        ? 'Now'
+        : `#${position}`;
 
   return (
-    <span className="flex h-7 min-w-7 shrink-0 items-center justify-center rounded-full bg-amber-400/20 px-1.5 text-[12px] font-bold text-amber-300">
+    <span
+      className="flex h-7 min-w-7 shrink-0 items-center justify-center rounded-full bg-amber-400/20 px-1.5 text-[12px] font-bold text-amber-300"
+      aria-label={
+        typeof position === 'number' && position >= 1
+          ? `Position ${position} in the queue`
+          : undefined
+      }
+    >
       {label}
     </span>
   );

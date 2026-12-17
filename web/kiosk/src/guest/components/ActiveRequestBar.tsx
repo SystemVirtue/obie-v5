@@ -25,18 +25,25 @@ export function ActiveRequestBar({
   stagedCount,
 }: ActiveRequestBarProps) {
   const atLimit = count >= maxActive;
-  // EDIT FOUR: lead with where the song actually sits ("#5 in the queue"),
-  // because that is the question a guest asks. Position is 0-based from the
-  // server and shown 1-based, matching the "#N" chip in My Requests.
+  // `active.position` is the song's own row in `queue.position`, where the
+  // player pins the song it is playing to position 0 and numbers everything
+  // still waiting from 1. So the raw value *is* the number of songs ahead —
+  // adding one counted the now-playing song as if it were still a request.
   const position =
-    typeof active.position === 'number' && active.position >= 0 ? active.position + 1 : null;
+    typeof active.position === 'number' && active.position > 0 ? active.position : null;
+  // Polling re-reads the position every few seconds, so this advances on its
+  // own as the queue drains: #3 → #2 → "Up next - #1 in the queue".
   const heading = position
-    ? `#${position} in the queue`
-    : maxActive <= 1
-      ? 'Your song is in the queue'
-      : atLimit
-        ? `You have ${count} of ${maxActive} requests in the queue`
-        : `You have ${count} of ${maxActive} — you can add ${maxActive - count} more`;
+    ? position === 1
+      ? 'Up next - #1 in the queue'
+      : `#${position} in the queue`
+    : typeof active.position === 'number' && active.position === 0
+      ? 'Playing now'
+      : maxActive <= 1
+        ? 'Your song is in the queue'
+        : atLimit
+          ? `You have ${count} of ${maxActive} requests in the queue`
+          : `You have ${count} of ${maxActive} — you can add ${maxActive - count} more`;
 
   return (
     <div className="border-t border-amber-400/25 bg-amber-400/10 px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">

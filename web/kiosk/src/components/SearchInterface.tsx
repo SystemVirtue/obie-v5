@@ -28,6 +28,7 @@ export const SearchInterface: React.FC<SearchInterfaceProps> = ({
   onSearchSourceChange,
   cloudflareEnabled = false,
   searchError = null,
+  searchProvider = null,
 }) => {
   console.log('SearchInterface props:', {
     isOpen,
@@ -106,6 +107,12 @@ export const SearchInterface: React.FC<SearchInterfaceProps> = ({
             <div className="p-4 border-b border-slate-700 flex items-center justify-between bg-slate-800/60 backdrop-blur">
               <BackToSearchButton onClick={onBackToSearch} />
             </div>
+
+            {searchProvider && searchProvider !== 'youtube' && !isSearching && (
+              <div className="mx-6 mt-3 px-4 py-2 rounded border border-amber-400/60 bg-amber-900/30 text-amber-100 text-base font-semibold">
+                Alternative search active
+              </div>
+            )}
 
             {searchError && !isSearching && (
               <div className="mx-6 mt-4 px-4 py-3 rounded border-2 border-red-500 bg-red-900/40 text-red-100 text-lg font-semibold">

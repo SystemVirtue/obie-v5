@@ -47,6 +47,18 @@ YOUTUBE_API_KEY_2=your-second-api-key
 # ... up to YOUTUBE_API_KEY_11
 ```
 
+Optional — the [keyless search fallback](#keyless-search-fallback) also reads
+these from the same file:
+
+```bash
+KEYLESS_INVIDIOUS_INSTANCES=https://inv.example.org,https://inv2.example.org
+KEYLESS_PIPED_INSTANCES=https://piped.example.org
+KEYLESS_YOUTUBE_PROVIDER=invidious
+KEYLESS_YOUTUBE_SECONDARY_PROVIDER=piped
+KEYLESS_YOUTUBE_TIMEOUT=8000
+KEYLESS_YOUTUBE_ENABLED=true
+```
+
 > **Important:** Supabase CLI v2 loads `supabase/functions/.env` into the Edge
 > Runtime automatically when you run `supabase start`. A `.env` in the project
 > root is *not* injected into Edge Functions. You must use the global CLI
@@ -86,6 +98,97 @@ supabase secrets set YOUTUBE_API_KEY=your-api-key-here
 supabase secrets list
 ```
 
+## Keyless Search Fallback
+
+When every configured YouTube Data API v3 key is **quota-exhausted**, search
+would normally fail outright. The keyless fallback lets a venue keep serving
+search results from an alternative, key-free source instead.
+
+It is entirely optional and **off by default**.
+
+### Turning it on
+
+1. Configure at least one instance URL as an Edge Function secret (see the
+   variables below). Without a usable instance the feature stays inert.
+2. In the Admin app go to **Settings → Kiosk → Keyless YouTube Searching** and
+   set it to **On** ("Enable alternative YouTube search when YouTube Data API
+   keys are exhausted.").
+
+The setting is stored per venue in `player_settings.keyless_search_enabled` and
+is read server-side on each search, so a change takes effect on the kiosk's next
+search with no redeploy. Only an administrator can change it; the setting,
+instance URLs and API keys are never sent to a client.
+
+### How it behaves
+
+- **Setting Off** — nothing changes. YouTube Data API v3, its key rotation and
+  its error handling behave exactly as before, and no keyless request is made.
+- **Setting On** — YouTube Data API v3 is still tried first, on every search. A
+  keyless provider is only used once every configured key is **confirmed**
+  quota-exhausted (`quotaExceeded`, `dailyLimitExceeded`, `rateLimitExceeded`,
+  or HTTP 429). It is a fallback, not a replacement: the moment a key works
+  again, the next search uses YouTube again.
+- Other failures — an invalid key, a disabled API, a permission error, a network
+  blip, a temporary server error — are **not** treated as quota exhaustion and
+  do not trigger the fallback, because switching provider would only hide the
+  real problem.
+- The kiosk shows a small "Alternative search active" note while the fallback is
+  serving results. Playback is unchanged: results still open in the official
+  YouTube player.
+
+### Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `KEYLESS_INVIDIOUS_INSTANCES` | *(empty)* | Comma- or space-separated Invidious base URLs. |
+| `KEYLESS_PIPED_INSTANCES` | *(empty)* | Comma- or space-separated Piped base URLs. |
+| `KEYLESS_YOUTUBE_PROVIDER` | first with instances | Keyless provider tried first (`invidious` or `piped`). |
+| `KEYLESS_YOUTUBE_SECONDARY_PROVIDER` | *(none)* | Provider tried when the primary cannot be reached. |
+| `KEYLESS_YOUTUBE_TIMEOUT` | `8000` | Per-request timeout in ms (clamped to 500–30000). |
+| `KEYLESS_YOUTUBE_ENABLED` | `true` | Deployment kill switch; `false` disables keyless search regardless of the admin setting. |
+
+Instance URLs are validated before use: HTTPS only, no credentials, no
+query/fragment, and private, loopback, link-local and cloud-metadata addresses
+are refused. Requests are server-side with a bounded timeout and are never
+followed across a redirect. Several instances may be listed per provider; the
+first healthy one is preferred and failover moves to the next.
+
+### Admin visibility
+
+Admins do not have to guess whether the fallback is working. **Admin → System
+Health** includes a `keyless_search_fallback` check reporting:
+
+- whether the admin setting and `KEYLESS_YOUTUBE_ENABLED` allow the fallback,
+- which keyless providers are configured (names only),
+- whether any YouTube Data API v3 key slot is currently valid,
+- whether the primary keyless provider is responding,
+- the last provider failure, if any.
+
+Instance URLs and API keys are never included in this output. The provider probe
+only runs when an administrator has actually turned the setting on, and is
+cached for 60 seconds so re-opening the page does not generate a steady stream
+of outbound requests.
+
+### ⚠️ Availability and policy risks
+
+Invidious and Piped are **unofficial, community-run third-party services**.
+They are **not officially supported YouTube API alternatives** and are not
+endorsed by YouTube/Google.
+
+- Public instances appear, move and disappear without notice, and may be
+  rate-limited, overloaded or down at any moment. Treat any single instance as
+  temporary.
+- Their availability, response schema and terms are outside this project's
+  control and may change or break without warning.
+- You are responsible for complying with the applicable YouTube terms, the
+  instance operator's terms, and copyright law.
+
+This project does **not** scrape YouTube directly, does not bypass CAPTCHAs,
+access controls or bot protection, and does not download videos or extract
+audio/video streams. Only the documented, unauthenticated search endpoints of
+the providers are used, and playback always goes through the official YouTube
+player.
+
 ## Rate Limits
 
 - **Free Tier**: 10,000 queries/day
@@ -105,6 +208,8 @@ supabase secrets list
 - You've hit the 10,000 queries/day limit
 - Wait until next day (resets at midnight Pacific Time)
 - Consider upgrading to paid tier or request quota increase
+- Or enable **[Keyless Searching](#keyless-search-fallback)** (Settings → Kiosk)
+  so search keeps working from an alternative provider while the quota is out
 
 ### "API not enabled"
 - Go to: https://console.cloud.google.com/apis/library/youtube.googleapis.com

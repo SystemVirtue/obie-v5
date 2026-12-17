@@ -82,7 +82,9 @@ Deno.serve(async (req) => {
   const slots = [
     'YOUTUBE_API_KEY',
     'YOUTUBE_API_KEYS',
-    ...Array.from({ length: 9 }, (_, i) => `YOUTUBE_API_KEY_${i + 1}`),
+    // Must match the rotation pool in youtube-scraper (`_1`..`_11`); a shorter
+    // list makes a valid key in a high slot invisible to this audit.
+    ...Array.from({ length: 11 }, (_, i) => `YOUTUBE_API_KEY_${i + 1}`),
   ];
 
   const results: AuditResult[] = [];

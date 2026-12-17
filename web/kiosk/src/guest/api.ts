@@ -87,6 +87,12 @@ export interface GuestSearchResponse {
   modes: GuestModeAvailability;
   /** The mode the server actually ran, after clamping to the venue's limits. */
   mode: GuestSearchMode;
+  /**
+   * Which provider answered the search. `'youtube'` is the normal YouTube Data
+   * API path; anything else means the venue's keyless fallback served it, which
+   * the guest page may note discreetly.
+   */
+  provider: string;
 }
 
 export interface GuestActiveRequest {
@@ -425,6 +431,7 @@ export async function searchMedia(
     sources,
     modes,
     mode,
+    provider: typeof payload.search_provider === 'string' ? payload.search_provider : 'youtube',
   };
 }
 

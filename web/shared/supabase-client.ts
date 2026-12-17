@@ -150,6 +150,13 @@ export interface PlayerSettings {
   kiosk_show_virtual_coin_button?: boolean;
   player_mode?: 'iframe' | 'ytm_desktop';
   cloudflare_enabled?: boolean;
+  /**
+   * When true, kiosk and guest search fall back to a configured keyless
+   * provider (Invidious/Piped) if every YouTube Data API v3 key is
+   * quota-exhausted. Requires a keyless instance to be configured in Edge
+   * Function secrets. Defaults to false, i.e. the pre-feature behaviour.
+   */
+  keyless_search_enabled?: boolean;
   /** @deprecated R2 origin is configured server-side; retained for older rows/clients. */
   cloudflare_r2_public_url?: string | null;
   silence_skip_enabled?: boolean;

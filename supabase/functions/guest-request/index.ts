@@ -25,6 +25,7 @@ import {
   getR2ObjectKeyFromUrl,
   R2_URL_TTL,
 } from '../_shared/r2-signing.ts';
+import { resolveKeylessAllowed } from '../_shared/keyless-setting.ts';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MIN_SECRET_LENGTH = 32;
@@ -486,14 +487,30 @@ async function mapLibraryRow(row: LibraryRow, file: R2FileRow): Promise<SearchRe
   };
 }
 
+/** A YouTube search outcome plus which provider actually answered it. */
+interface YouTubeSearchOutcome {
+  results: SearchResult[];
+  /** `null` means the standard YouTube Data API path served the query. */
+  provider: string | null;
+}
+
 /**
  * YouTube search, proxied through youtube-scraper exactly the way kiosk-handler
  * does it so API-key rotation and the embeddability filter behave identically.
  *
+ * `keylessAllowed` is the venue's `player_settings.keyless_search_enabled`
+ * setting. It is forwarded so the scraper may fall back to a keyless provider
+ * when every API key is quota-exhausted; when it is false the request is
+ * byte-for-byte what it was before the feature existed.
+ *
  * Never throws: a YouTube outage or an exhausted API-key pool must not break
  * guest search, which still has the venue's own library to serve.
  */
-async function searchYouTube(query: string, limit: number): Promise<SearchResult[]> {
+async function searchYouTube(
+  query: string,
+  limit: number,
+  keylessAllowed: boolean
+): Promise<YouTubeSearchOutcome> {
   try {
     const response = await fetch(`${SUPABASE_URL}/functions/v1/youtube-scraper`, {
       method: 'POST',
@@ -501,18 +518,19 @@ async function searchYouTube(query: string, limit: number): Promise<SearchResult
         'Content-Type': 'application/json',
         Authorization: `Bearer ${SERVICE_ROLE_KEY}`,
       },
-      body: JSON.stringify({ query, type: 'search' }),
+      body: JSON.stringify({ query, type: 'search', keyless_allowed: keylessAllowed }),
     });
 
     if (!response.ok) {
       console.error('[guest-request] youtube search failed:', response.status);
-      return [];
+      return { results: [], provider: null };
     }
 
-    const payload = (await response.json()) as { videos?: ScraperVideo[] };
+    const payload = (await response.json()) as { videos?: ScraperVideo[]; provider?: string };
     const videos = Array.isArray(payload?.videos) ? payload.videos : [];
+    const provider = typeof payload?.provider === 'string' ? payload.provider : null;
 
-    return videos
+    const results = videos
       .filter((video) => typeof video.id === 'string' && video.id.length > 0)
       .slice(0, limit)
       .map((video) => {
@@ -532,12 +550,14 @@ async function searchYouTube(query: string, limit: number): Promise<SearchResult
           is_karaoke: looksLikeKaraoke(video.title),
         };
       });
+
+    return { results, provider };
   } catch (error) {
     console.error(
       '[guest-request] youtube search error:',
       error instanceof Error ? error.message : 'unknown'
     );
-    return [];
+    return { results: [], provider: null };
   }
 }
 
@@ -615,13 +635,20 @@ async function handleSearch(req: Request, claims: GuestClaims, body: Record<stri
 
   // The venue's own catalogue is always first, and any YouTube row it already
   // covers is dropped, so a song never appears twice.
-  const youtube = includeYouTube
-    ? (await searchYouTube(rawQuery, boundedLimit)).filter(
-        // Karaoke / Singalong is a karaoke-only view, so a YouTube result the
-        // heuristics do not read as karaoke has no business in it.
-        (row) => mode !== 'karaoke' || row.is_karaoke
-      )
-    : [];
+  //
+  // The keyless setting is only read when YouTube is actually queried, so a
+  // venue with YouTube off pays nothing for the feature.
+  const keylessAllowed = includeYouTube
+    ? await resolveKeylessAllowed(supabase, claims.pid)
+    : false;
+  const youtubeOutcome = includeYouTube
+    ? await searchYouTube(rawQuery, boundedLimit, keylessAllowed)
+    : { results: [], provider: null };
+  const youtube = youtubeOutcome.results.filter(
+    // Karaoke / Singalong is a karaoke-only view, so a YouTube result the
+    // heuristics do not read as karaoke has no business in it.
+    (row) => mode !== 'karaoke' || row.is_karaoke
+  );
 
   return json(req, {
     ok: true,
@@ -631,6 +658,10 @@ async function handleSearch(req: Request, claims: GuestClaims, body: Record<stri
     sources,
     modes,
     mode,
+    // Which provider answered. 'youtube' is the normal path; anything else means
+    // the keyless fallback served this search, which the guest page may note
+    // discreetly. No provider configuration is ever included.
+    search_provider: youtubeOutcome.provider ?? 'youtube',
   });
 }
 

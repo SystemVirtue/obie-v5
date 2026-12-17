@@ -794,7 +794,11 @@ function SearchPanel() {
     setPlaylistPickerFor(null);
     try {
       const [ytSettled, r2Settled] = await Promise.allSettled([
-        callKioskHandler({ action: 'search', query: trimmed }) as Promise<{ videos?: AdminSearchResult[] }>,
+        callKioskHandler({
+          action: 'search',
+          query: trimmed,
+          player_id: PLAYER_ID,
+        }) as Promise<{ videos?: AdminSearchResult[] }>,
         callKioskHandler({
           action: 'search_r2',
           query: trimmed,
@@ -2492,6 +2496,14 @@ function SettingsPanel({ view, settings, prefs }: { view: ViewId; settings: Play
               <Toggle checked={!!local.cloudflare_enabled} onChange={() => handleToggle('cloudflare_enabled' as keyof PlayerSettings)} />
             </SettingsRow>
           )}
+          {/* Applies immediately via handleToggle, like the other live switches.
+              Only rendered once the column exists, so an admin UI deployed ahead
+              of the migration cannot offer a toggle that would silently fail. */}
+          {'keyless_search_enabled' in local && (
+            <SettingsRow label="Keyless YouTube Searching" desc="Enable alternative YouTube search when YouTube Data API keys are exhausted.">
+              <Toggle checked={!!local.keyless_search_enabled} onChange={() => handleToggle('keyless_search_enabled' as keyof PlayerSettings)} />
+            </SettingsRow>
+          )}
           <div style={{ marginTop: 20 }}><SaveBtn onSave={handleSaveKiosk} loading={saving} /></div>
 
           {/* Local Media folder */}
@@ -3089,7 +3101,7 @@ function SystemHealthPanel() {
           <div style={{ flex: 1 }}>
             <div style={{ fontFamily: 'var(--font-display)', color: '#fff', fontSize: 16, fontWeight: 700 }}>Production Canary</div>
             <div style={{ fontFamily: 'var(--font-mono)', color: 'rgba(255,255,255,0.5)', fontSize: 11, marginTop: 2 }}>
-              Environment, Supabase database, player endpoint, catalog, log, and YouTube key checks.
+              Environment, Supabase database, player endpoint, catalog, log, YouTube key, and keyless fallback checks.
             </div>
           </div>
         </div>

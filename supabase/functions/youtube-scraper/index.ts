@@ -1,8 +1,26 @@
 // YouTube Scraper Edge Function
 // Fetches metadata from YouTube videos and playlists using YouTube Data API v3
 /// <reference lib="deno.window" />
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { corsHeaders } from '../_shared/cors.ts';
-import { shouldRotateApiKey } from '../_shared/youtube-api-key-rotation.ts';
+import { resolveKeylessAllowedForRequest } from '../_shared/keyless-setting.ts';
+import {
+  classifyYouTubeFailure,
+  partitionApiKeys,
+  shouldRotateApiKey,
+  summariseKeyFailures,
+  type KeyAttemptFailure,
+  type YouTubeFailureKind,
+} from '../_shared/youtube-api-key-rotation.ts';
+import {
+  buildProviders,
+  decideKeylessFallback,
+  hasUsableProvider,
+  loadKeylessConfig,
+  runKeylessSearch,
+  type NormalisedSearchResult,
+  type ProviderRegistry,
+} from '../_shared/youtube-search/index.ts';
 
 // Type definitions
 interface ApiKey {
@@ -16,12 +34,15 @@ interface Video {
   artist: string;
   duration: number;
   thumbnail: string;
+  thumbnailUrl?: string;
   url: string;
   embeddable?: boolean;
   oembedOk?: boolean | null;
   playabilityStatus?: 'unknown' | 'playable' | 'embed_blocked' | 'restricted' | 'unavailable' | 'invalid' | 'check_failed';
   playabilityReason?: string | null;
   alternativeScore?: number;
+  /** Which provider produced this row: absent for YouTube Data API v3. */
+  provider?: string;
 }
 
 const SEARCH_EMBED_CHECK_CONCURRENCY = 4;
@@ -31,14 +52,14 @@ const SEARCH_EMBED_CHECK_CONCURRENCY = 4;
 // YOUTUBE_API_KEYS) so the documented setup path works without renaming.
 // These must be configured in your Supabase project settings
 function loadApiKeys(): ApiKey[] {
-  const keys: ApiKey[] = [];
+  const candidates: ApiKey[] = [];
   const seen = new Set<string>();
 
   const add = (raw: string | undefined, name: string) => {
     const key = raw?.trim();
     if (!key || seen.has(key)) return;
     seen.add(key);
-    keys.push({ key, name });
+    candidates.push({ key, name });
   };
 
   // Single-key forms first, so the documented setup path works out of the box.
@@ -52,7 +73,17 @@ function loadApiKeys(): ApiKey[] {
     add(Deno.env.get(`YOUTUBE_API_KEY_${i}`), `Key ${i}`);
   }
 
-  return keys;
+  // One malformed secret (for example a pasted JS array instead of a key list)
+  // can contribute dozens of junk entries. Each costs a request per search and
+  // buries the real failure, so drop them — without ever emptying the pool.
+  const { usable, rejected } = partitionApiKeys(candidates);
+  if (rejected.length > 0) {
+    const sources = [...new Set(rejected.map((entry) => entry.name))].join(', ');
+    console.warn(
+      `Ignoring ${rejected.length} malformed YouTube API key entr${rejected.length === 1 ? 'y' : 'ies'} from ${sources}; expected "AIza" followed by 35 URL-safe characters.`
+    );
+  }
+  return usable;
 }
 
 const API_KEYS: ApiKey[] = loadApiKeys();
@@ -65,6 +96,47 @@ let lastKnownGoodIndex: number | null = null;
 // Validate that at least one API key is configured
 if (API_KEYS.length === 0) {
   console.error('ERROR: No YouTube API keys configured. Set YOUTUBE_API_KEY (single) or YOUTUBE_API_KEY_1 through YOUTUBE_API_KEY_11 in Supabase secrets.');
+}
+
+// Keyless fallback. Read once per isolate; both values are immutable for the
+// lifetime of the process, so there is no repeated environment parsing.
+// The feature stays completely inert unless an operator configures at least one
+// instance URL *and* enables the setting for the venue.
+const KEYLESS_CONFIG = loadKeylessConfig();
+const KEYLESS_PROVIDERS: ProviderRegistry = buildProviders(KEYLESS_CONFIG);
+
+if (KEYLESS_CONFIG.enabled && !hasUsableProvider(KEYLESS_CONFIG)) {
+  console.log('[youtube-scraper] Keyless fallback is enabled but no provider instance is configured; it will stay idle.');
+}
+
+/**
+ * A key-level API failure, tagged with how it failed so the caller can decide
+ * whether a keyless provider is a legitimate fallback (quota) or whether the
+ * real problem is a bad key that a fallback would only hide.
+ */
+// Lazily created service-role client, used only to resolve the venue's keyless
+// setting when a caller did not resolve it itself. Created on first use so the
+// cost is paid once per isolate and never on the ordinary kiosk path, which
+// sends the already-resolved flag.
+let settingsClient: any = null;
+function settingsReader(): any {
+  if (!settingsClient) {
+    settingsClient = createClient(
+      Deno.env.get('SUPABASE_URL') ?? '',
+      Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+    );
+  }
+  return settingsClient;
+}
+
+class YouTubeApiKeyError extends Error {
+  readonly kind: YouTubeFailureKind;
+
+  constructor(message: string, kind: YouTubeFailureKind) {
+    super(message);
+    this.name = 'YouTubeApiKeyError';
+    this.kind = kind;
+  }
 }
 
 function getNextApiKey(): string {
@@ -126,10 +198,16 @@ async function handleYouTubeApiError(response: Response, apiKey: string): Promis
   }
 
   markKeyAsFailed(apiKey);
-  throw new Error(`YouTube API key failed (${reason || response.status}): ${message}`);
+  const kind = classifyYouTubeFailure(response.status, reason, message);
+  throw new YouTubeApiKeyError(`YouTube API key failed (${reason || response.status}): ${message}`, kind);
 }
 
-Deno.serve(async (req: Request): Promise<Response> => {
+/**
+ * The Edge Function's request handler. Exported so it can be exercised directly
+ * by tests; the `Deno.serve(handler)` call below is still the runtime entry
+ * point, so nothing about deployment changes.
+ */
+export async function handler(req: Request): Promise<Response> {
   // Handle CORS preflight
   if (req.method === 'OPTIONS') {
     return new Response('ok', {
@@ -152,9 +230,26 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     let videos: Video[] = [];
     let lastError: Error | null = null;
+    const keyFailures: KeyAttemptFailure[] = [];
     const maxRetries = API_KEYS.length; // Try all keys if needed
     const body = await req.json();
     const { url, query, type = 'auto' } = body;
+    // Every search origin must honour the same toggle. Callers that have
+    // already resolved the venue setting send a boolean, which is used as-is;
+    // anything else (admin paths, or a caller that forgot) is resolved here
+    // from `player_settings.keyless_search_enabled`, so a missing flag can
+    // never silently disable the fallback for one origin.
+    const keylessAllowed = await resolveKeylessAllowedForRequest(
+      body.keyless_allowed,
+      settingsReader,
+      body.player_id
+    );
+    let quotaExhausted = false;
+    // Every action that actually performs a YouTube search benefits from the
+    // fallback, so admin playlist/alternative searches honour the toggle too.
+    // Non-search actions (URL resolution, metadata, playability) are excluded
+    // so their behaviour is untouched.
+    const keylessEligible = (type === 'search' || type === 'alternatives') && keylessAllowed;
     if (type !== 'search' && type !== 'alternatives' && !url && !body.video_id && !body.video_ids) {
       return new Response(JSON.stringify({
         error: 'url, video_id, or video_ids is required'
@@ -244,7 +339,18 @@ Deno.serve(async (req: Request): Promise<Response> => {
         lastError = error instanceof Error ? error : new Error(String(error));
         // Try the next configured key when this key is exhausted, disabled,
         // invalid, or blocked by referrer/IP restrictions for Edge/server calls.
+        if (lastError instanceof YouTubeApiKeyError) {
+          keyFailures.push({ message: lastError.message, kind: lastError.kind });
+          // Remember whether quota was a reason we ran out of keys, because that
+          // is the only failure a keyless provider can actually resolve.
+          if (lastError.kind === 'quota') quotaExhausted = true;
+          console.log(`YouTube API key failed on attempt ${attempt + 1}, trying next key: ${lastError.message}`);
+          continue;
+        }
         if (lastError.message.includes('YouTube API key failed')) {
+          // Raised without a typed kind; still a rotation failure, so record it
+          // as a key problem rather than a quota one.
+          keyFailures.push({ message: lastError.message, kind: 'key' });
           console.log(`YouTube API key failed on attempt ${attempt + 1}, trying next key: ${lastError.message}`);
           continue;
         }
@@ -254,7 +360,57 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
     // If we exhausted all retries
     if (videos.length === 0 && lastError) {
-      throw new Error(`All API keys exhausted: ${lastError.message}`);
+      // Rotation walks the whole pool, so `lastError` is frequently a junk
+      // key's "API key not valid" arriving *after* every real key already
+      // reported quota exhaustion. Surfacing the last error hides the
+      // actionable 429 quota cause, so report the most explanatory one.
+      const summary = summariseKeyFailures(keyFailures) ?? {
+        message: lastError.message,
+        kind: quotaExhausted ? 'quota' as const : 'key' as const,
+      };
+      const decision = decideKeylessFallback({
+        // Non-key failures are rethrown inside the loop, so reaching here means
+        // every key failed: either on quota or because the key itself is bad.
+        failureKind: summary.kind === 'quota' ? 'quota' : 'key',
+        keylessAllowed: keylessEligible,
+        config: KEYLESS_CONFIG,
+      });
+
+      if (decision.shouldFallback) {
+        // `alternatives` searches by title/artist and then ranks by similarity;
+        // reuse that same query and ranking so a fallback result set is
+        // shaped exactly like the Data API's.
+        const keylessQuery = type === 'alternatives' ? alternativesQuery(body) : (query ?? '');
+        const keyless = await runKeylessSearch(keylessQuery, KEYLESS_CONFIG, KEYLESS_PROVIDERS, { limit: 15 });
+        if (keyless.provider) {
+          let mapped = await filterKeylessResultsForEmbedding(
+            keyless.results.map(keylessResultToVideo)
+          );
+          if (type === 'alternatives') {
+            mapped = rankAlternatives(mapped, body);
+          }
+          console.log(
+            `[youtube-scraper] Keyless fallback served by ${keyless.provider}: ${mapped.length}/${keyless.results.length} playable result(s)`
+          );
+          return new Response(JSON.stringify({
+            videos: mapped,
+            count: mapped.length,
+            provider: keyless.provider,
+            keyless: true
+          }), {
+            status: 200,
+            headers: {
+              ...corsHeaders,
+              'Content-Type': 'application/json'
+            }
+          });
+        }
+        console.warn(`[youtube-scraper] Keyless fallback unavailable: ${keyless.failure}`);
+      } else {
+        console.log(`[youtube-scraper] Keyless fallback not used: ${decision.reason}`);
+      }
+
+      throw new Error(`All API keys exhausted: ${summary.message}`);
     }
 
     return new Response(JSON.stringify({
@@ -280,7 +436,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
       }
     });
   }
-});
+}
+
+// The runtime entry point. Tests import this module to call `handler` directly
+// and set YOUTUBE_SCRAPER_NO_SERVE so repeated imports do not fight over the
+// listen port; the flag is never set in a deployed Edge Function, so production
+// behaviour is unchanged.
+if (Deno.env.get('YOUTUBE_SCRAPER_NO_SERVE') !== '1') {
+  Deno.serve(handler);
+}
+
 // Extract YouTube video ID from various URL formats
 function extractVideoId(url: string): string | null {
   const patterns = [
@@ -460,6 +625,57 @@ async function filterSearchResultsForEmbedding(videos: Video[]): Promise<Video[]
   return validated;
 }
 
+/**
+ * YouTube titles are usually "Artist - Song"; split them the same way the Data
+ * API path does so every provider's rows render identically. Anything without a
+ * separator keeps its full title and falls back to the channel name.
+ */
+function splitArtistAndTitle(rawTitle: string, channelTitle: string): { title: string; artist: string } {
+  const text = String(rawTitle ?? '');
+  const parts = text.split(' - ');
+  if (parts.length > 1) {
+    return { title: parts.slice(1).join(' - ').trim(), artist: parts[0].trim() };
+  }
+  return { title: text, artist: channelTitle };
+}
+
+/** Map a normalised keyless result onto the scraper's native `Video` shape. */
+function keylessResultToVideo(result: NormalisedSearchResult): Video {
+  const { title, artist } = splitArtistAndTitle(result.title, result.channelTitle);
+  return {
+    id: result.videoId,
+    title,
+    artist,
+    duration: result.duration,
+    thumbnail: result.thumbnailUrl,
+    thumbnailUrl: result.thumbnailUrl,
+    // Playback always goes through the official YouTube player.
+    url: result.videoUrl,
+    // Keyless providers do not report an `embeddable` flag, so this is "not
+    // known to be blocked" rather than a claim.
+    embeddable: true,
+    provider: result.provider,
+  };
+}
+
+/**
+ * Embeddability filter for keyless results.
+ *
+ * The Data API reports an `embeddable` flag, which is why its results can be
+ * filtered strictly down to confirmed-playable items. Invidious and Piped do
+ * not, so an inconclusive oEmbed probe (`unknown`, `check_failed`) is not
+ * evidence that a video is unplayable — dropping those would throw away most of
+ * the fallback's results for no benefit. Only a confirmed negative is removed.
+ */
+async function filterKeylessResultsForEmbedding(videos: Video[]): Promise<Video[]> {
+  if (videos.length === 0) return videos;
+
+  const checked = await annotateVideosForEmbedding(videos);
+  return checked.filter(
+    (video) => video.playabilityStatus !== 'embed_blocked' && video.playabilityStatus !== 'unavailable'
+  );
+}
+
 async function annotateVideosForEmbedding(videos: Video[]): Promise<Video[]> {
   if (videos.length === 0) return videos;
 
@@ -529,15 +745,29 @@ async function verifyEmbeddable(video: Video): Promise<Video> {
   }
 }
 
-async function fetchAlternatives(body: any, apiKey: string): Promise<Video[]> {
+/**
+ * The search query an `alternatives` request implies: an explicit `query`, else
+ * the target's artist and title. Shared with the keyless fallback so both
+ * providers search for the same thing.
+ */
+function alternativesQuery(body: any): string {
   const title = String(body.title || '').trim();
   const artist = String(body.artist || '').trim();
-  const query = String(body.query || [artist, title].filter(Boolean).join(' ')).trim();
+  return String(body.query || [artist, title].filter(Boolean).join(' ')).trim();
+}
+
+/**
+ * Score and trim a candidate set for an `alternatives` request. Shared with the
+ * keyless fallback so results from every provider are ranked identically.
+ */
+function rankAlternatives(videos: Video[], body: any): Video[] {
+  const title = String(body.title || '').trim();
+  const artist = String(body.artist || '').trim();
   const excludedId = String(body.exclude_video_id || body.youtube_id || '').trim();
   const targetDuration = Number(body.duration || 0);
   const maxResults = Math.max(1, Math.min(Number(body.max_results || 5), 10));
 
-  return (await fetchSearch(query, apiKey))
+  return videos
     .filter((video) => video.id !== excludedId)
     .map((video) => ({
       ...video,
@@ -545,6 +775,10 @@ async function fetchAlternatives(body: any, apiKey: string): Promise<Video[]> {
     }))
     .sort((a, b) => (b.alternativeScore || 0) - (a.alternativeScore || 0))
     .slice(0, maxResults);
+}
+
+async function fetchAlternatives(body: any, apiKey: string): Promise<Video[]> {
+  return rankAlternatives(await fetchSearch(alternativesQuery(body), apiKey), body);
 }
 
 function normalizeForScore(value: string): string {

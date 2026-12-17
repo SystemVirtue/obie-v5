@@ -41,6 +41,9 @@ function KioskApp() {
   const [playerStatus, setPlayerStatus] = useState<PlayerStatus | null>(null);
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [searchError, setSearchError] = useState<string | null>(null);
+  // Which provider answered the last search; only set when the keyless
+  // fallback served it, so a null value means the normal YouTube path.
+  const [searchProvider, setSearchProvider] = useState<string | null>(null);
   const [selectedResult, setSelectedResult] = useState<SearchResult | null>(null);
   const [showConfirm, setShowConfirm] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
@@ -216,6 +219,7 @@ function KioskApp() {
       try {
         setIsSearching(true);
         setSearchResults([]);
+        setSearchProvider(null);
 
         let ytQuery = query;
         if (includeKaraoke) {
@@ -223,7 +227,12 @@ function KioskApp() {
         }
 
         const [ytSettled, r2Settled] = await Promise.allSettled([
-          callKioskHandler({ action: 'search', query: ytQuery }) as Promise<{ videos?: any[] }>,
+          // `player_id` lets kiosk-handler read this venue's keyless-search
+          // setting server-side; without it the fallback can never activate.
+          callKioskHandler({ action: 'search', query: ytQuery, player_id: PLAYER_ID }) as Promise<{
+            videos?: any[];
+            provider?: string;
+          }>,
           callKioskHandler({
             action: 'search_r2',
             query,
@@ -234,6 +243,9 @@ function KioskApp() {
 
         const ytVideos = ytSettled.status === 'fulfilled' ? (ytSettled.value?.videos || []) : [];
         const r2Videos = r2Settled.status === 'fulfilled' ? (r2Settled.value?.videos || []) : [];
+
+        // `provider` is only present when the keyless fallback answered.
+        setSearchProvider(ytSettled.status === 'fulfilled' ? (ytSettled.value?.provider ?? null) : null);
 
         setSearchResults([...r2Videos, ...ytVideos]);
 
@@ -255,6 +267,7 @@ function KioskApp() {
       } catch (error) {
         console.error('Search failed:', error);
         setSearchResults([]);
+        setSearchProvider(null);
         setSearchError(`Search failed: ${(error as any)?.message ?? error}`);
         setShowSearchResults(true);
         setShowKeyboard(false);
@@ -501,11 +514,13 @@ function KioskApp() {
               setShowSearchResults(false);
               setSearchQuery('');
               setSearchError(null);
+              setSearchProvider(null);
             }}
             searchQuery={searchQuery}
             onSearchQueryChange={setSearchQuery}
             searchResults={searchResults}
             searchError={searchError}
+            searchProvider={searchProvider}
             isSearching={isSearching}
             showKeyboard={showKeyboard}
             showSearchResults={showSearchResults}

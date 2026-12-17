@@ -1,5 +1,12 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { corsHeaders } from '../_shared/cors.ts';
+import {
+  buildProviders,
+  getProviderHealth,
+  hasUsableProvider,
+  loadKeylessConfig,
+  providerOrder,
+} from '../_shared/youtube-search/index.ts';
 
 type CheckStatus = 'ok' | 'warn' | 'error';
 
@@ -20,6 +27,8 @@ const OPTIONAL_ENV = [
   'YOUTUBE_API_KEYS',
   'CLOUDFLARE_R2_PUBLIC_URL',
   'CLOUDFLARE_R2_ENDPOINT',
+  'KEYLESS_INVIDIOUS_INSTANCES',
+  'KEYLESS_PIPED_INSTANCES',
 ];
 
 const PLAYER_ID = '00000000-0000-0000-0000-000000000001';
@@ -215,11 +224,13 @@ Deno.serve(async (req: Request): Promise<Response> => {
       },
     });
 
+    let youtubeApiKeysAvailable: boolean | null = null;
     try {
       const keyAudit = await maybeFetchJson(`${Deno.env.get('SUPABASE_URL')}/functions/v1/youtube-key-audit`, {});
       const results = Array.isArray(keyAudit.results) ? keyAudit.results : [];
       const valid = results.filter((result: any) => result.status === 'valid').length;
       const configured = results.filter((result: any) => result.configured && result.status !== 'duplicate').length;
+      youtubeApiKeysAvailable = valid > 0;
       addCheck(checks, {
         name: 'youtube_api_key_audit',
         status: valid > 0 ? 'ok' : configured > 0 ? 'warn' : 'warn',
@@ -236,6 +247,80 @@ Deno.serve(async (req: Request): Promise<Response> => {
     } catch (error) {
       addCheck(checks, {
         name: 'youtube_api_key_audit',
+        status: 'warn',
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+
+    // Keyless fallback status for administrators. Reports the configured
+    // providers by name only — never an instance URL, an API key or any other
+    // credential. YTV3 stays the preferred provider; this only describes the
+    // safety net behind it.
+    try {
+      const keylessConfig = loadKeylessConfig();
+      const order = providerOrder(keylessConfig);
+      const usable = hasUsableProvider(keylessConfig);
+
+      const { data: settings } = await supabase
+        .from('player_settings')
+        .select('keyless_search_enabled')
+        .eq('player_id', PLAYER_ID)
+        .maybeSingle();
+      const adminEnabled = (settings as { keyless_search_enabled?: boolean | null } | null)?.keyless_search_enabled === true;
+
+      // "Quota exhausted" is decided per search and is not persisted, so the
+      // honest proxy is whether any YTV3 key slot is currently valid.
+      const details: Record<string, unknown> = {
+        admin_setting_enabled: adminEnabled,
+        environment_enabled: keylessConfig.enabled,
+        configured_keyless_providers: order,
+        youtube_api_keys_available: youtubeApiKeysAvailable,
+      };
+
+      if (!usable) {
+        addCheck(checks, {
+          name: 'keyless_search_fallback',
+          // Disabled with nothing configured is the documented default.
+          status: adminEnabled ? 'warn' : 'ok',
+          message: adminEnabled
+            ? 'Keyless fallback is enabled but no provider instance is configured'
+            : 'Keyless fallback is disabled and no provider instance is configured',
+          details,
+        });
+      } else {
+        let status: CheckStatus = 'ok';
+        let message: string;
+
+        if (!adminEnabled) {
+          message = `Keyless fallback is configured (${order.join(', ')}) but disabled by the admin setting`;
+        } else if (!keylessConfig.enabled) {
+          status = 'warn';
+          message = 'Keyless fallback is enabled by the admin setting but disabled by KEYLESS_YOUTUBE_ENABLED';
+        } else {
+          // Only probe a public instance when administrators have actually
+          // turned the fallback on, so an unused feature never generates
+          // outbound traffic. The check itself is memoised for 60 seconds.
+          const provider = buildProviders(keylessConfig)[order[0]];
+          if (!provider) {
+            status = 'warn';
+            message = 'Keyless fallback is enabled but no provider could be instantiated';
+          } else {
+            const health = await getProviderHealth(provider);
+            status = health.ok ? 'ok' : 'warn';
+            message = health.ok
+              ? `Keyless fallback is active; ${order[0]} is responding`
+              : `Keyless fallback is active but ${order[0]} is not responding: ${health.reason ?? 'unknown reason'}`;
+            details.primary_provider = order[0];
+            details.primary_provider_responding = health.ok;
+            details.last_provider_failure = health.ok ? null : (health.reason ?? 'unknown reason');
+          }
+        }
+
+        addCheck(checks, { name: 'keyless_search_fallback', status, message, details });
+      }
+    } catch (error) {
+      addCheck(checks, {
+        name: 'keyless_search_fallback',
         status: 'warn',
         message: error instanceof Error ? error.message : String(error),
       });

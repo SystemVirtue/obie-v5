@@ -47,7 +47,7 @@ export function ModeRadio({ value, modes, onChange }: ModeRadioProps) {
     <div
       role="radiogroup"
       aria-label="What to search"
-      className="flex gap-1 rounded-2xl bg-white/8 p-1"
+      className="flex gap-1.5 rounded-2xl bg-white/8 p-1.5"
     >
       {visible.map((mode) => {
         const selected = mode === value;
@@ -62,8 +62,10 @@ export function ModeRadio({ value, modes, onChange }: ModeRadioProps) {
             aria-label={copy.title}
             title={copy.title}
             onClick={() => onChange(mode)}
-            className={`flex min-w-0 flex-1 flex-col items-center justify-center rounded-xl px-1 py-1.5 transition ${
-              selected ? 'bg-amber-400 text-black' : 'text-white/60 active:bg-white/10'
+            className={`flex min-w-0 flex-1 flex-col items-center justify-center rounded-xl border-2 px-1 py-1.5 transition ${
+              selected
+                ? 'border-amber-300 bg-amber-400 text-black'
+                : 'border-amber-400/40 text-white/70 active:bg-white/10'
             }`}
           >
             <span className="text-[13px] font-bold leading-tight">{copy.label}</span>

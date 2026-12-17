@@ -36,4 +36,10 @@ export interface SearchInterfaceProps {
   cloudflareEnabled?: boolean;
   /** Set when one or both search backends failed, so the kiosk shows why results are missing. */
   searchError?: string | null;
+  /**
+   * Which provider answered the last search. Absent or `'youtube'` is the normal
+   * YouTube Data API path; anything else means the keyless fallback served it,
+   * which the kiosk may note discreetly.
+   */
+  searchProvider?: string | null;
 }
