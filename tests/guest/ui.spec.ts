@@ -157,10 +157,21 @@ test('a guest can find a song and request it', async ({ page }) => {
 
   await page.getByRole('button', { name: 'Add', exact: true }).first().click();
 
-  await expect(page.getByText('You already have a request in the queue')).toBeVisible({
+  // Adding is a two-step decision: nothing is requested until the guest has
+  // seen the song that will actually play.
+  const sheet = page.getByRole('dialog');
+  await expect(sheet.getByText('Confirm your request')).toBeVisible();
+  await expect(sheet.getByRole('heading', { name: 'Love Story' })).toBeVisible();
+  expect(activeGuestRequests()).toBe(0);
+
+  await sheet.getByRole('button', { name: 'Add to queue' }).click();
+
+  // The sheet closes and the first request earns the guest a name prompt. That
+  // is the app's own signal the request landed, so the reads below are ordered
+  // after the write rather than racing it.
+  await expect(page.getByRole('heading', { name: 'What should we call you?' })).toBeVisible({
     timeout: 10_000,
   });
-  await expect(page.getByRole('button', { name: 'Add', exact: true }).first()).toBeDisabled();
 
   // The database is the source of truth for what the guest just did.
   expect(activeGuestRequests()).toBe(1);
