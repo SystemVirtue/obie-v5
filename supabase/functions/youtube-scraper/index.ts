@@ -376,6 +376,7 @@ export async function handler(req: Request): Promise<Response> {
         config: KEYLESS_CONFIG,
       });
 
+      let keylessNote = '';
       if (decision.shouldFallback) {
         // `alternatives` searches by title/artist and then ranks by similarity;
         // reuse that same query and ranking so a fallback result set is
@@ -406,11 +407,12 @@ export async function handler(req: Request): Promise<Response> {
           });
         }
         console.warn(`[youtube-scraper] Keyless fallback unavailable: ${keyless.failure}`);
+        keylessNote = `; keyless fallback also failed: ${keyless.failure ?? 'unknown reason'}`;
       } else {
         console.log(`[youtube-scraper] Keyless fallback not used: ${decision.reason}`);
       }
 
-      throw new Error(`All API keys exhausted: ${summary.message}`);
+      throw new Error(`All API keys exhausted: ${summary.message}${keylessNote}`);
     }
 
     return new Response(JSON.stringify({

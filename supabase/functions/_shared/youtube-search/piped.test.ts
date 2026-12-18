@@ -166,3 +166,17 @@ Deno.test('piped health check reports ok and failure', async () => {
   assertEquals(health.provider, 'piped');
   assert(health.reason !== null);
 });
+
+Deno.test('piped health check accepts the plain-text body the endpoint really sends', async () => {
+  // Piped answers `/healthcheck` with `text/plain`, so parsing it as JSON used
+  // to report a working instance as malformed.
+  const ok = createPipedProvider({
+    instances: ['https://piped.example.com'],
+    timeoutMs: 1000,
+    fetchImpl: (() =>
+      Promise.resolve(
+        new Response('OK', { status: 200, headers: { 'content-type': 'text/plain' } })
+      )) as unknown as typeof fetch,
+  });
+  assertEquals(await ok.healthCheck(), { ok: true, provider: 'piped', reason: null });
+});
