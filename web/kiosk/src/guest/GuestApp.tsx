@@ -43,7 +43,6 @@ import { Toast } from './components/Toast';
 const SNAPSHOT_POLL_MS = 12_000;
 /** Expiry countdown + session validity re-check. */
 const STATUS_REFRESH_MS = 30_000;
-const SEARCH_DEBOUNCE_MS = 350;
 const MIN_QUERY_LENGTH = 3;
 const TOAST_MS = 5_000;
 /** Venue this guest build is branded for. */
@@ -62,6 +61,10 @@ export function GuestApp() {
   const [maxActive, setMaxActive] = useState(1);
 
   const [query, setQuery] = useState('');
+  // The query that was actually submitted. Typing never searches: this changes
+  // only when the guest presses the search button or the keyboard's search key.
+  // `seq` is bumped on every press so re-submitting identical text still runs.
+  const [submitted, setSubmitted] = useState<{ query: string; seq: number } | null>(null);
   // Which media the guest wants to see. 'all' is the widest, and the selector
   // falls back to whatever the venue can actually deliver if it is narrowed.
   const [mode, setMode] = useState<GuestSearchMode>('all');
@@ -276,59 +279,54 @@ export function GuestApp() {
 
   /* --------------------------------------------------------------- search */
 
-  useEffect(() => {
-    if (phase !== 'ready' || !session) return;
-
+  const submitSearch = useCallback(() => {
     const trimmed = query.trim();
-    if (trimmed.length < MIN_QUERY_LENGTH) {
-      // Bump the generation so an in-flight response for a longer query cannot
-      // land on a now-cleared list.
-      searchGeneration.current += 1;
-      setResults([]);
-      setHasSearched(false);
-      setSearchProvider('youtube');
-      setSearching(false);
-      return;
-    }
+    if (trimmed.length < MIN_QUERY_LENGTH) return;
+    // Drop the phone keyboard so the results the guest just asked for are on
+    // screen rather than behind it. The blur is explicit because iOS does not
+    // move focus off a text field when a button is tapped.
+    inputRef.current?.blur();
+    setSearching(true);
+    setSubmitted((prev) => ({ query: trimmed, seq: (prev?.seq ?? 0) + 1 }));
+  }, [query]);
+
+  useEffect(() => {
+    if (phase !== 'ready' || !session || !submitted) return;
 
     setSearching(true);
     const generation = ++searchGeneration.current;
 
-    const handle = window.setTimeout(() => {
-      void (async () => {
-        try {
-          const {
-            results: found,
-            modes: nextModes,
-            mode: ranMode,
-            provider,
-          } = await searchMedia(session.token, trimmed, { mode });
-          if (searchGeneration.current !== generation) return;
-          setResults(found);
-          setHasSearched(true);
-          setSearchProvider(provider);
-          // The venue can change a switch mid-session, so adopt whatever the
-          // server reports and let the selector follow it.
-          applyModes(nextModes);
-          setMode(ranMode);
-        } catch (error) {
-          if (searchGeneration.current !== generation) return;
-          setResults([]);
-          setHasSearched(false);
-          setSearchProvider('youtube');
-          if (error instanceof GuestError && error.code === 'session_expired') {
-            void refreshStatus(session.token);
-            return;
-          }
-          if (error instanceof GuestError) showToast(guestErrorMessage(error));
-        } finally {
-          if (searchGeneration.current === generation) setSearching(false);
+    void (async () => {
+      try {
+        const {
+          results: found,
+          modes: nextModes,
+          mode: ranMode,
+          provider,
+        } = await searchMedia(session.token, submitted.query, { mode });
+        if (searchGeneration.current !== generation) return;
+        setResults(found);
+        setHasSearched(true);
+        setSearchProvider(provider);
+        // The venue can change a switch mid-session, so adopt whatever the
+        // server reports and let the selector follow it.
+        applyModes(nextModes);
+        setMode(ranMode);
+      } catch (error) {
+        if (searchGeneration.current !== generation) return;
+        setResults([]);
+        setHasSearched(false);
+        setSearchProvider('youtube');
+        if (error instanceof GuestError && error.code === 'session_expired') {
+          void refreshStatus(session.token);
+          return;
         }
-      })();
-    }, SEARCH_DEBOUNCE_MS);
-
-    return () => window.clearTimeout(handle);
-  }, [query, mode, phase, session, refreshStatus, showToast, applyModes]);
+        if (error instanceof GuestError) showToast(guestErrorMessage(error));
+      } finally {
+        if (searchGeneration.current === generation) setSearching(false);
+      }
+    })();
+  }, [submitted, mode, phase, session, refreshStatus, showToast, applyModes]);
 
   /* -------------------------------------------------------- keyboard inset */
 
@@ -549,6 +547,9 @@ export function GuestApp() {
   const stagedFull = atRequestLimit && staged.length >= stagedLimit;
   const canAdd = !stagedFull && pendingId === null;
   const belowMin = query.trim().length > 0 && query.trim().length < MIN_QUERY_LENGTH;
+  // What the visible results actually correspond to, which is not the same as
+  // what is currently in the box once the guest starts editing again.
+  const submittedQuery = submitted?.query ?? null;
   const minutesLeft = Math.max(0, Math.ceil(msLeft / 60_000));
   const nowPlaying = nowPlayingFrom(queue);
 
@@ -585,7 +586,12 @@ export function GuestApp() {
       </div>
 
       <div className="px-4">
-        <SearchInput ref={inputRef} value={query} onChange={setQuery} />
+        <SearchInput
+          ref={inputRef}
+          value={query}
+          onChange={setQuery}
+          onSubmit={submitSearch}
+        />
       </div>
 
       <div
@@ -596,21 +602,21 @@ export function GuestApp() {
           <p className="py-8 text-center text-[13px] text-white/40">Searching…</p>
         )}
 
-        {!searching && belowMin && (
+        {!searching && belowMin && results.length === 0 && (
           <p className="py-8 text-center text-[13px] text-white/40">
-            Type at least {MIN_QUERY_LENGTH} letters
+            Type at least {MIN_QUERY_LENGTH} letters, then press search
           </p>
         )}
 
         {!searching && !belowMin && hasSearched && results.length === 0 && (
           <p className="py-8 text-center text-[13px] text-white/40">
-            No songs found for “{query.trim()}”
+            No songs found for “{submittedQuery}”
           </p>
         )}
 
         {!belowMin && !hasSearched && results.length === 0 && !searching && (
           <p className="py-8 text-center text-[13px] text-white/40">
-            Search by song or artist, then tap Add.
+            Type a song or artist, then press search.
           </p>
         )}
 

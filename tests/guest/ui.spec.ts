@@ -31,12 +31,24 @@ test.afterEach(async ({ page }) => {
   await page.unrouteAll({ behavior: 'ignoreErrors' });
 });
 
-/** Send the app's function calls to the URL the function actually answers on. */
-async function forwardFunctionCalls(page: Page): Promise<void> {
+/**
+ * Send the app's function calls to the URL the function actually answers on,
+ * counting the search actions along the way. A search is the expensive unit
+ * here: it spends the shared, daily-capped YouTube quota.
+ */
+async function forwardFunctionCalls(page: Page): Promise<{ searchCalls: () => number }> {
+  let searchCalls = 0;
   await page.route(FN_PATTERN, async (route) => {
+    try {
+      const body = route.request().postDataJSON() as { action?: string } | null;
+      if (body?.action === 'search') searchCalls += 1;
+    } catch {
+      // A request without a JSON body is not a search.
+    }
     const response = await route.fetch({ url: guestUrl() });
     await route.fulfill({ response });
   });
+  return { searchCalls: () => searchCalls };
 }
 
 /* ------------------------------------------------- production safety gate */
@@ -99,6 +111,35 @@ test('the search box hands typing to the phone keyboard', async ({ page }) => {
 
   await input.fill('love');
   await expect(page.getByLabel('Clear search')).toBeVisible();
+  // The explicit submit is a real, tappable control on the same screen.
+  await expect(page.getByRole('button', { name: 'Search', exact: true })).toBeVisible();
+});
+
+test('searching is an explicit action, never a side effect of typing', async ({ page }) => {
+  test.skip(!(await guestFunctionReachable()), 'guest function is not reachable');
+  seedTrack({ title: 'Love Story', artist: 'Taylor Swift' });
+  const search = await forwardFunctionCalls(page);
+  await page.goto(GUEST_ENTRY);
+
+  const input = page.getByPlaceholder('Search for a song or artist');
+  await input.fill('love story');
+
+  // Well past the 350ms debounce this flow used to have: typing alone must not
+  // spend a search, and must not paint results.
+  await page.waitForTimeout(1_500);
+  expect(search.searchCalls()).toBe(0);
+  await expect(page.getByText('Love Story')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+
+  await expect(page.getByText('Love Story').first()).toBeVisible({ timeout: 10_000 });
+  expect(search.searchCalls()).toBe(1);
+
+  // Re-pressing the same text searches again (the input is the source of truth
+  // for what the guest sees, not a "did the query change" comparison).
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await page.waitForTimeout(1_000);
+  expect(search.searchCalls()).toBe(2);
 });
 
 test('a guest can find a song and request it', async ({ page }) => {
@@ -109,6 +150,7 @@ test('a guest can find a song and request it', async ({ page }) => {
 
   const input = page.getByPlaceholder('Search for a song or artist');
   await input.fill('love story');
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
 
   const row = page.getByText('Love Story').first();
   await expect(row).toBeVisible({ timeout: 10_000 });
