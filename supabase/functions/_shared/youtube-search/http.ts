@@ -88,6 +88,27 @@ export async function fetchWithTimeout(url: string, options: FetchOptions): Prom
 }
 
 /**
+ * Assert a 2xx status, without caring about the body.
+ *
+ * Liveness probes use this: Piped's `/healthcheck` answers `text/plain`, so
+ * forcing it through `readJson` reported a perfectly healthy instance as
+ * malformed — and in turn made `system-health` claim the fallback was down.
+ */
+export function readOk(
+  response: Response,
+  provider: SearchProviderName,
+  instance?: string
+): void {
+  if (response.ok) return;
+  const kind = classifyHttpStatus(response.status);
+  throw new YouTubeSearchError(
+    kind,
+    `${provider} instance returned ${response.status}${instance ? ` (${instance})` : ''}`,
+    provider
+  );
+}
+
+/**
  * Read a JSON body, translating a non-2xx status or unparseable body into a
  * typed failure.
  */
@@ -96,14 +117,7 @@ export async function readJson(
   provider: SearchProviderName,
   instance?: string
 ): Promise<unknown> {
-  if (!response.ok) {
-    const kind = classifyHttpStatus(response.status);
-    throw new YouTubeSearchError(
-      kind,
-      `${provider} instance returned ${response.status}${instance ? ` (${instance})` : ''}`,
-      provider
-    );
-  }
+  readOk(response, provider, instance);
 
   try {
     return await response.json();

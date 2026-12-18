@@ -9,8 +9,13 @@
 // reach the search surface. Like the Invidious adapter, this never attempts to
 // circumvent an instance's rate limiting or bot protection.
 
-import { fetchWithTimeout, readJson } from './http.ts';
-import { createPreferenceState, tryInstances, type PreferenceState } from './multi-instance.ts';
+import { fetchWithTimeout, readJson, readOk } from './http.ts';
+import {
+  createPreferenceState,
+  tryInstances,
+  type InstanceRetryConfig,
+  type PreferenceState,
+} from './multi-instance.ts';
 import {
   DEFAULT_PROVIDER_LIMIT,
   YouTubeSearchError,
@@ -87,6 +92,8 @@ export interface PipedProviderOptions {
   timeoutMs: number;
   fetchImpl?: typeof fetch;
   state?: PreferenceState;
+  /** Retry policy for transient instance failures. Defaults to the shared policy. */
+  retry?: InstanceRetryConfig;
 }
 
 export function createPipedProvider(options: PipedProviderOptions): YouTubeSearchProvider {
@@ -101,35 +108,48 @@ export function createPipedProvider(options: PipedProviderOptions): YouTubeSearc
       if (!trimmed) return [];
       const limit = Math.max(1, Math.min(searchOptions.limit ?? DEFAULT_PROVIDER_LIMIT, 50));
 
-      return await tryInstances('piped', options.instances, state, async (instance) => {
-        const url = `${instance}/search?q=${encodeURIComponent(trimmed)}&filter=videos`;
-        const response = await fetchWithTimeout(url, {
-          timeoutMs: options.timeoutMs,
-          provider: 'piped',
-          instance,
-          signal: searchOptions.signal,
-          headers: { Accept: 'application/json' },
-          fetchImpl,
-        });
-        const payload = await readJson(response, 'piped', instance);
-        return normalisePipedResults(payload, instance).slice(0, limit);
-      });
+      return await tryInstances(
+        'piped',
+        options.instances,
+        state,
+        async (instance) => {
+          const url = `${instance}/search?q=${encodeURIComponent(trimmed)}&filter=videos`;
+          const response = await fetchWithTimeout(url, {
+            timeoutMs: options.timeoutMs,
+            provider: 'piped',
+            instance,
+            signal: searchOptions.signal,
+            headers: { Accept: 'application/json' },
+            fetchImpl,
+          });
+          const payload = await readJson(response, 'piped', instance);
+          return normalisePipedResults(payload, instance).slice(0, limit);
+        },
+        { ...options.retry, signal: searchOptions.signal }
+      );
     },
 
     async healthCheck(): Promise<ProviderHealth> {
       try {
-        await tryInstances('piped', options.instances, state, async (instance) => {
-          // `/healthcheck` is Piped's documented lightweight liveness endpoint.
-          const response = await fetchWithTimeout(`${instance}/healthcheck`, {
-            timeoutMs: options.timeoutMs,
-            provider: 'piped',
-            instance,
-            headers: { Accept: 'application/json' },
-            fetchImpl,
-          });
-          await readJson(response, 'piped', instance);
-          return true;
-        });
+        await tryInstances(
+          'piped',
+          options.instances,
+          state,
+          async (instance) => {
+            // `/healthcheck` is Piped's documented lightweight liveness
+            // endpoint; it answers `text/plain`, so the body is not parsed.
+            const response = await fetchWithTimeout(`${instance}/healthcheck`, {
+              timeoutMs: options.timeoutMs,
+              provider: 'piped',
+              instance,
+              headers: { Accept: 'application/json' },
+              fetchImpl,
+            });
+            readOk(response, 'piped', instance);
+            return true;
+          },
+          options.retry
+        );
         return { ok: true, provider: 'piped', reason: null };
       } catch (error) {
         return {

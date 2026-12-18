@@ -11,7 +11,12 @@
 // next configured instance (or the fallback provider) is tried.
 
 import { readJson, fetchWithTimeout } from './http.ts';
-import { createPreferenceState, tryInstances, type PreferenceState } from './multi-instance.ts';
+import {
+  createPreferenceState,
+  tryInstances,
+  type InstanceRetryConfig,
+  type PreferenceState,
+} from './multi-instance.ts';
 import {
   DEFAULT_PROVIDER_LIMIT,
   YouTubeSearchError,
@@ -103,6 +108,8 @@ export interface InvidiousProviderOptions {
   fetchImpl?: typeof fetch;
   /** Shared across calls so failover sticks to a healthy instance. */
   state?: PreferenceState;
+  /** Retry policy for transient instance failures. Defaults to the shared policy. */
+  retry?: InstanceRetryConfig;
 }
 
 export function createInvidiousProvider(options: InvidiousProviderOptions): YouTubeSearchProvider {
@@ -136,24 +143,34 @@ export function createInvidiousProvider(options: InvidiousProviderOptions): YouT
       const trimmed = query.trim();
       if (!trimmed) return [];
       const limit = Math.max(1, Math.min(searchOptions.limit ?? DEFAULT_PROVIDER_LIMIT, 50));
-      return await tryInstances('invidious', options.instances, state, (instance) =>
-        searchInstance(instance, trimmed, limit, searchOptions.signal)
+      return await tryInstances(
+        'invidious',
+        options.instances,
+        state,
+        (instance) => searchInstance(instance, trimmed, limit, searchOptions.signal),
+        { ...options.retry, signal: searchOptions.signal }
       );
     },
 
     async healthCheck(): Promise<ProviderHealth> {
       try {
-        await tryInstances('invidious', options.instances, state, async (instance) => {
-          const response = await fetchWithTimeout(`${instance}/api/v1/stats`, {
-            timeoutMs: options.timeoutMs,
-            provider: 'invidious',
-            instance,
-            headers: { Accept: 'application/json' },
-            fetchImpl,
-          });
-          await readJson(response, 'invidious', instance);
-          return true;
-        });
+        await tryInstances(
+          'invidious',
+          options.instances,
+          state,
+          async (instance) => {
+            const response = await fetchWithTimeout(`${instance}/api/v1/stats`, {
+              timeoutMs: options.timeoutMs,
+              provider: 'invidious',
+              instance,
+              headers: { Accept: 'application/json' },
+              fetchImpl,
+            });
+            await readJson(response, 'invidious', instance);
+            return true;
+          },
+          options.retry
+        );
         return { ok: true, provider: 'invidious', reason: null };
       } catch (error) {
         return {
